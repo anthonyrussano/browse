@@ -31,7 +31,7 @@ describe(disableHandoffEnvironmentVariable, () => {
     expect(handoffGuidance()).toContain('call `handoff("what the user should do")`')
     process.env[disableHandoffEnvironmentVariable] = "1"
     expect(handoffGuidance()).toContain("handoffs are disabled")
-    expect(handoffGuidance()).toContain("keep working around it")
+    expect(handoffGuidance()).toContain("return at once without the user doing anything")
     expect(handoffGuidance()).not.toContain('call `handoff("what the user should do")`')
   })
 
