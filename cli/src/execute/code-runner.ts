@@ -31,7 +31,7 @@ import type {
 } from "../snapshot.ts"
 import type { WebMcpHelper } from "./webmcp.ts"
 import { createExecuteLogCapture, createSandboxConsole } from "./log-capture.ts"
-import { delay, timedOut, withTimeout } from "./page-recovery.ts"
+import { delay, handoffsDisabled, timedOut, withTimeout } from "./page-recovery.ts"
 import { safePageUrl } from "./target-selection.ts"
 
 // Full Node modules, only with OPENCODE_BROWSER_ALLOW_NODE=1. Sandboxed execute code gets sandboxModules.
@@ -185,7 +185,7 @@ export async function detectChallenge(page: Page, options: { readonly waitMs: nu
     status: "blocked",
     url,
     waitedMs,
-    recommendation: current.kind === "block" ? "stop" : "handoff",
+    recommendation: current.kind === "block" || handoffsDisabled() ? "continue" : "handoff",
   }
 }
 

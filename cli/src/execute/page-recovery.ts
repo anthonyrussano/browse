@@ -1,6 +1,7 @@
 import { Effect, Schema } from "effect"
 import type { BrowserContext, Page } from "patchright-core"
 import type { HandoffOutcome } from "../session-manager/handoff.ts"
+export { disableHandoffEnvironmentVariable, handoffDisabledMessage, handoffsDisabled } from "../session-manager/handoff.ts"
 import { cliCommand } from "../paths.ts"
 import { runtimeFailureKind } from "../update/runtime-diagnostics.ts"
 import { resolvePageTargetId } from "./target-selection.ts"

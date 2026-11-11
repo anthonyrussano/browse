@@ -167,6 +167,11 @@ always assert the expected URL or stable element after `handoff`. If the action
 was already done and only the human step remains, call `handoff(message)` without
 `start`. The default timeout is ten minutes.
 
+When the relay runs with `OPENCODE_BROWSER_DISABLE_HANDOFF=1` no person is
+available: `handoff()` and `demonstrate()` return at once (skipping `start`)
+and execute reports a warning. Don't wait for the user; work around the step
+and report what you couldn't do.
+
 After an execute call navigates or fails, browse checks the page for a bot
 challenge or block and reports `aftermath.challenge`. Non-interactive checks
 (Cloudflare "Just a moment...", silent Akamai or AWS WAF checks) usually clear

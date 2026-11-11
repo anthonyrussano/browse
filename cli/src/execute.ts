@@ -31,6 +31,7 @@ import {
   adoptedPageConnectTimeoutMs,
   defaultActionTimeoutMs,
   defaultHandoffTimeoutMs,
+  handoffsDisabled,
   defaultPageClosedWarning,
   defaultPageReattachedWarning,
   defaultPageRepairedWarning,
@@ -349,6 +350,7 @@ export class ExecuteSandbox extends DefaultPageHost {
       if (
         request.handoffOnAuthFailure === true &&
         sandbox.options.requestHandoff !== undefined &&
+        !handoffsDisabled() &&
         isAuthFailure
       ) {
         const requestHandoff = sandbox.options.requestHandoff
@@ -655,6 +657,7 @@ export class ExecuteSandbox extends DefaultPageHost {
       resolveDefaultPage: () => this.getSessionPage({ context }),
       disconnectSettled: () => this.disconnectSettled(),
       warnSyntheticInput: () => this.warnSyntheticInput(),
+      warnHandoffSkipped: (warning) => this.addWarningOnce(warning),
     })
   }
 

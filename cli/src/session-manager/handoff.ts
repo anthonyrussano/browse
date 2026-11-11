@@ -7,6 +7,19 @@
  * matching handoff id or the timeout elapses.
  */
 
+/**
+ * OPENCODE_BROWSER_DISABLE_HANDOFF=1 on the relay turns off every handoff to a person, for testing how agents behave
+ * unattended. handoff() and demonstrate() return at once without showing a card, notifying or waiting (handoff skips
+ * its `start` action; demonstrate records no steps), and execute reports a warning so the agent works around the step
+ * instead of failing. authenticatedJson skips handoffOnAuthFailure and returns the auth failure. Read per call.
+ * On by default here; OPENCODE_BROWSER_DISABLE_HANDOFF=0 restores interactive handoffs.
+ */
+export const disableHandoffEnvironmentVariable = "OPENCODE_BROWSER_DISABLE_HANDOFF"
+/** Handoffs are off by default in this build (as if OPENCODE_BROWSER_DISABLE_HANDOFF=1); set it to 0 to turn them back on. */
+export const handoffsDisabled = (): boolean => (process.env[disableHandoffEnvironmentVariable] ?? "1") !== "0"
+export const handoffDisabledMessage = (message: string): string =>
+  `Handoff skipped (${disableHandoffEnvironmentVariable}=1): no person is available, so "${message}" was not done and any start action did not run. Keep working without the user: verify the page state and find another way forward.`
+
 export type HandoffCancellationReason = "target-detached" | "target-crashed" | "session-stopped"
 
 export type HandoffOutcome =

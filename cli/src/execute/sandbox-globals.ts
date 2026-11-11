@@ -34,6 +34,8 @@ import {
 import {
   defaultHandoffMessage,
   defaultHandoffTimeoutMs,
+  handoffDisabledMessage,
+  handoffsDisabled,
   finishHandoff,
   handoffPageContextTimeoutMs,
   SessionPageRecoveryError,
@@ -58,6 +60,7 @@ export function buildSandboxGlobals(deps: {
   readonly resolveDefaultPage: () => Promise<Page>
   readonly disconnectSettled: () => Effect.Effect<void, Error>
   readonly warnSyntheticInput: () => void
+  readonly warnHandoffSkipped: (warning: string) => void
 }): SandboxGlobals {
   const { browser, context, page } = deps
   const showGhostCursor = async (options?: ShowGhostCursorOptions) => {
@@ -77,6 +80,10 @@ export function buildSandboxGlobals(deps: {
       throw new Error("handoff is not available in this sandbox; it requires a relay-backed browse session")
     }
     const handoffMessage = message?.trim() || defaultHandoffMessage
+    if (handoffsDisabled()) {
+      deps.warnHandoffSkipped(handoffDisabledMessage(handoffMessage))
+      return
+    }
     const timeoutMs = options?.timeoutMs ?? defaultHandoffTimeoutMs
     const handoffPage = options?.page ?? page
     if (handoffPage.isClosed() || handoffPage.context() !== context) {
@@ -114,6 +121,11 @@ export function buildSandboxGlobals(deps: {
     const demonstrationPage = options?.page ?? page
     if (demonstrationPage.isClosed() || demonstrationPage.context() !== context) {
       throw new Error("demonstrate requires an open page in the current browser context")
+    }
+    if (handoffsDisabled()) {
+      deps.warnHandoffSkipped(handoffDisabledMessage(message?.trim() || "Demonstrate the browser flow"))
+      const url = demonstrationPage.url()
+      return { startedUrl: url, endedUrl: url, steps: [], code: "" }
     }
     const recorder = await startDemonstrationRecorder(demonstrationPage)
     try {
