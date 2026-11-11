@@ -167,22 +167,32 @@ always assert the expected URL or stable element after `handoff`. If the action
 was already done and only the human step remains, call `handoff(message)` without
 `start`. The default timeout is ten minutes.
 
-When the relay runs with `OPENCODE_BROWSER_DISABLE_HANDOFF=1` no person is
-available: `handoff()` and `demonstrate()` return at once (skipping `start`)
-and execute reports a warning. Don't wait for the user; work around the step
-and report what you couldn't do.
+In this build handoffs are disabled by default, so no person is available:
+`handoff()` and `demonstrate()` return at once (skipping `start`, with no
+recorded steps) and execute reports a warning. Don't wait for the user; work
+around the step and report what you couldn't do. Setting
+`OPENCODE_BROWSER_DISABLE_HANDOFF=0` on the relay restores the interactive
+handoffs described above.
 
 After an execute call navigates or fails, browse checks the page for a bot
 challenge or block and reports `aftermath.challenge`. Non-interactive checks
 (Cloudflare "Just a moment...", silent Akamai or AWS WAF checks) usually clear
-themselves; browse waits up to 15 seconds. For an interactive challenge
-(`recommendation: "handoff"`), call `handoff("Solve the security check on
-<origin>, then click Continue")` and verify afterwards. For a block
-(`recommendation: "stop"`), stop and tell the user.
+themselves; browse waits up to 15 seconds.
 
-**Never try to solve a challenge yourself, and don't retry-loop a blocked site.**
-Reloading or re-navigating makes the block worse for the user's IP address and
-accounts. Hand off or stop.
+With handoffs disabled (the default), an interactive challenge or a block that
+is still there reports `recommendation: "continue"`. You can attempt to solve a
+captcha or challenge yourself. If the attempt fails, or the site refused the
+visit outright, continue another way (a different page, source or route) and
+report the block if nothing else works.
+
+With handoffs enabled, an interactive challenge reports
+`recommendation: "handoff"`: call `handoff("Solve the security check on
+<origin>, then click Continue")` and verify afterwards. Don't try to solve it
+yourself in that mode. A block reports `recommendation: "continue"` in this
+build, but the warning still says to stop or tell the user, so do that.
+
+**Never retry-loop a blocked site.** Reloading or re-navigating makes the block
+worse for the user's IP address and accounts.
 
 Password managers are extension-owned UI: focusing a credential or card field
 can open an inline menu that blocks automation for that tab. Ask the user to

@@ -32,10 +32,12 @@ describe(disableHandoffEnvironmentVariable, () => {
     process.env[disableHandoffEnvironmentVariable] = "1"
     expect(handoffGuidance()).toContain("handoffs are disabled")
     expect(handoffGuidance()).toContain("return at once without the user doing anything")
+    expect(handoffGuidance()).toContain("You can attempt to solve a captcha or challenge yourself")
+    expect(handoffGuidance()).toContain("Never retry-loop a blocked site")
     expect(handoffGuidance()).not.toContain('call `handoff("what the user should do")`')
   })
 
-  test("an interactive challenge with recommendation stop doesn't suggest handoff", () => {
+  test("an unattended interactive challenge allows an attempt and forbids retry loops", () => {
     const warning = challengeWarning({
       vendor: "perimeterx",
       kind: "interactive",
@@ -43,10 +45,27 @@ describe(disableHandoffEnvironmentVariable, () => {
       status: "blocked",
       url: "https://example.com/x",
       waitedMs: 0,
-      recommendation: "stop",
+      recommendation: "continue",
     })
     expect(warning).toContain("Handoffs are disabled")
+    expect(warning).toContain("You can attempt to solve the captcha or challenge yourself")
+    expect(warning).toContain("Never retry-loop a blocked site")
     expect(warning).not.toContain("handoff(")
+  })
+
+  test("an unattended outright block reports continue and forbids retry loops", () => {
+    process.env[disableHandoffEnvironmentVariable] = "1"
+    const warning = challengeWarning({
+      vendor: "cloudflare",
+      kind: "block",
+      signal: "title: Sorry, you have been blocked",
+      status: "blocked",
+      url: "https://example.com/x",
+      waitedMs: 0,
+      recommendation: "continue",
+    })
+    expect(warning).toContain("Never retry-loop a blocked site")
+    expect(warning).not.toContain("tell the user")
   })
 })
 

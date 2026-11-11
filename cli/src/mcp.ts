@@ -73,9 +73,9 @@ const toolCallFinished = () => {
 
 const interactiveHandoffGuidance = `When only a person can proceed — login, 2FA, passkey, captcha or payment confirmation — call \`handoff("what the user should do")\` and wait. Pass \`start\` for an action that itself blocks. Never solve a captcha yourself and never retry-loop a blocked site; if a challenge is interactive or the site refuses the visit, hand off or stop and tell the user.`
 
-const unattendedHandoffGuidance = `No person is available: handoffs are disabled (${disableHandoffEnvironmentVariable}=1). Don't call \`handoff()\` or \`demonstrate()\`; they return at once without the user doing anything and add a warning. You can attempt to solve a captcha or challenge yourself.`
+const unattendedHandoffGuidance = `No person is available: handoffs are disabled (the default in this build; ${disableHandoffEnvironmentVariable}=0 turns them on). Don't call \`handoff()\` or \`demonstrate()\`; they return at once without the user doing anything and add a warning. You can attempt to solve a captcha or challenge yourself. Never retry-loop a blocked site: reloading or re-navigating makes the block worse for the user's IP address and accounts, so continue another way and report what you couldn't do.`
 
-/** The handoff paragraph, for an attended or unattended (OPENCODE_BROWSER_DISABLE_HANDOFF=1) run. */
+/** The handoff paragraph: unattended by default, attended when OPENCODE_BROWSER_DISABLE_HANDOFF=0. */
 export const handoffGuidance = (): string => handoffsDisabled() ? unattendedHandoffGuidance : interactiveHandoffGuidance
 
 /** Initialize instructions: what the tool list can't say on its own. Keep this short; details belong on the tools. */

@@ -7,7 +7,8 @@
  *   WAF's silent challenges, a DataDome device check). Execute waits for it to go away, up to a bound.
  * - `interactive`: a challenge only a person should answer (Turnstile or reCAPTCHA/hCaptcha checkboxes, PerimeterX
  *   "Press & Hold", a DataDome or AWS WAF captcha). Execute never touches it: it reports `blocked` and recommends
- *   `handoff()`.
+ *   `handoff()`. With handoffs disabled (the default in this fork), it recommends `continue` and the agent may attempt
+ *   the challenge itself.
  * - `block`: the site refused the visit outright (Cloudflare "Sorry, you have been blocked", Akamai or Imperva "Access
  *   Denied"). Retrying makes it worse; the agent should stop or ask the user.
  *
@@ -19,6 +20,8 @@
  * Pure module apart from the page-side probe source, which runs in Patchright's isolated world (not visible to the
  * page's own scripts).
  */
+
+import { handoffsDisabled } from "../session-manager/handoff.ts"
 
 export type ChallengeVendor =
   | "cloudflare"
@@ -241,7 +244,10 @@ export function challengeWarning(outcome: ChallengeOutcome): string | undefined 
     return `Blocked by a ${outcome.vendor} ${outcome.kind} challenge on ${where} (${outcome.signal}${outcome.waitedMs > 0 ? `, still there after ${Math.round(outcome.waitedMs / 1000)} s` : ""}). Don't retry, reload or try to solve it: call handoff("Solve the security check on ${where}, then click Continue") so the user does it, or stop.`
   }
   if (outcome.kind !== "block") {
-    return `Blocked by a ${outcome.vendor} ${outcome.kind} challenge on ${where} (${outcome.signal}). Handoffs are disabled, so no person can solve it. Don't retry, reload or try to solve it: continue another way (a different page, source or route) and report the block if nothing else works.`
+    return `Blocked by a ${outcome.vendor} ${outcome.kind} challenge on ${where} (${outcome.signal}). Handoffs are disabled, so no person can solve it. You can attempt to solve the captcha or challenge yourself. Never retry-loop a blocked site: if your attempt fails, continue another way (a different page, source or route) and report the block if nothing else works.`
+  }
+  if (handoffsDisabled()) {
+    return `Blocked: ${where} refused the visit (${outcome.vendor}, ${outcome.signal}). Never retry-loop a blocked site: reloading or re-navigating makes the block worse for the user's IP address and accounts. Continue another way (a different page, source or route) and report the block if nothing else works.`
   }
   return `Blocked: ${where} refused the visit (${outcome.vendor}, ${outcome.signal}). Don't retry or reload in a loop, which makes the block worse for the user's IP and account: stop, or tell the user.`
 }
