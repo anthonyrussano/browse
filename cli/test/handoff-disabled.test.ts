@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { challengeWarning } from "../src/execute/challenge-detection.ts"
-import { handoffGuidance } from "../src/mcp.ts"
+import { handoffGuidance } from "../src/agent-guide.ts"
 import { disableHandoffEnvironmentVariable, handoffDisabledMessage, handoffsDisabled } from "../src/session-manager/handoff.ts"
 
 const original = process.env[disableHandoffEnvironmentVariable]
@@ -30,8 +30,8 @@ describe(disableHandoffEnvironmentVariable, () => {
     process.env[disableHandoffEnvironmentVariable] = "0"
     expect(handoffGuidance()).toContain('call `handoff("what the user should do")`')
     process.env[disableHandoffEnvironmentVariable] = "1"
-    expect(handoffGuidance()).toContain("handoffs are disabled")
-    expect(handoffGuidance()).toContain("return at once without the user doing anything")
+    expect(handoffGuidance()).toContain("Handoffs are disabled")
+    expect(handoffGuidance()).toContain("return immediately with a warning")
     expect(handoffGuidance()).toContain("You can attempt to solve a captcha or challenge yourself")
     expect(handoffGuidance()).toContain("Never retry-loop a blocked site")
     expect(handoffGuidance()).not.toContain('call `handoff("what the user should do")`')
@@ -86,7 +86,6 @@ describe("sandbox handoff with handoffs disabled", () => {
       realm: undefined,
       snapshotRefs: {} as never,
       networkCapture: {} as never,
-      secrets: {} as never,
       requestHandoff: async () => {
         requested++
         return "resolved"

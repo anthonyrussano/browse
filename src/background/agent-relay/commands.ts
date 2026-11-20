@@ -6,12 +6,7 @@ import {
   type JsonObject,
   type PageStatus,
 } from "../../agent-relay/protocol"
-import type {
-  OffscreenCancelRecordingResult,
-  OffscreenStatusRecordingResult,
-  OffscreenStopRecordingResult,
-} from "../../agent-relay/recording-types"
-import type { AgentRelayUpdate, RelayAutoUpdate, RelayOverrides } from "../../shared/protocol"
+import { MUTE_TABS_KEY, muteTabs, type AgentRelayUpdate, type RelayAutoUpdate, type RelayOverrides } from "../../shared/protocol"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
@@ -36,8 +31,9 @@ import {
   type AgentRelayLog,
 } from "./wire"
 
-// The relay's tabs.create RPC times out after 15 s (cli/src/relay/rpc.ts); the handler answers within 12 s so the
-// reply still has time to arrive. A Chrome call that never settles (tab groups in Dia) must not use that up.
+// The relay's tabs.create RPC waits 30 s by default (cli/src/relay/rpc.ts, OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS); the
+// handler answers within 12 s so the reply still has time to arrive. A Chrome call that never settles (tab groups in
+// Dia) must not use that up.
 // The budget includes beginCreate and opening the tab, so a slow open shortens the about:blank load wait.
 const CREATE_BUDGET_MS = 12_000
 // Vivaldi accepts a debugger attach on a tab that is still loading but then never answers its commands. The relay
@@ -64,7 +60,6 @@ export function createRelayCommands(deps: {
   readonly log: AgentRelayLog
   readonly cdp: { count: number; errors: number }
   readonly relayTabs: Set<number>
-  readonly recordingTabs: Set<number>
   readonly pageStatuses: Map<number, PageStatus>
   readonly badges: Map<number, AgentBadge>
   readonly currentSocket: () => WebSocket | undefined
@@ -83,8 +78,6 @@ export function createRelayCommands(deps: {
   readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
   /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
   readonly consumeCanceledUngroup: (tabId: number) => boolean
-  readonly startRecording: (params: JsonObject | undefined) => Promise<JsonObject>
-  readonly recordingCall: <Result>(action: string, tabId: number) => Promise<Result>
 }) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
@@ -149,7 +142,9 @@ export function createRelayCommands(deps: {
         const tabId = number(params, "tabId")
         deps.forget(tabId)
         await DebuggerHub.detach(tabId)
-        await deps.ungroup(tabId, { finished: true })
+        // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
+        // number of minutes) decides when it closes. Any other detach finishes with the tab.
+        if (params?.release !== true) await deps.ungroup(tabId, { finished: true })
         return {}
       }
       case "debugger.sendCommand":
@@ -160,9 +155,12 @@ export function createRelayCommands(deps: {
         // of the user's tabs.
         const url = typeof params?.url === "string" ? params.url : "about:blank"
         const active = params?.active === true
+        const keepOpen = params?.keepOpen === true
         deps.log.add("tabs.create.start", { blank: url === "about:blank", active })
         const deadline = Date.now() + CREATE_BUDGET_MS
-        const creating = await TabCleanup.beginCreate(url)
+        const creating = await TabCleanup.beginCreate(url, keepOpen)
+        // Read once, before the tab exists: the mute agent tabs setting decides whether this one opens quiet.
+        const muted = muteTabs((await chrome.storage.local.get(MUTE_TABS_KEY))[MUTE_TABS_KEY]) === "on"
         const opened = await AgentWindow.open(url, {
           active,
           ...(AgentWindow.isPlacement(params?.window) ? { override: params.window } : {}),
@@ -183,10 +181,10 @@ export function createRelayCommands(deps: {
           lastFocused: opened.lastFocused,
           normalWindows: opened.normalWindows,
         })
-        TabCleanup.track(tab.id)
-        // A discarded tab loses the debugger and the agent's page. Issued now but not awaited: the answer must not
-        // wait on it.
-        void chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined)
+        TabCleanup.track(tab.id, { keepOpen })
+        // A discarded tab loses the debugger and the agent's page, and the mute agent tabs setting mutes it. Not
+        // awaited: a Chrome call that hangs must not hold the answer.
+        void chrome.tabs.update(tab.id, { autoDiscardable: false, ...(muted ? { muted: true } : {}) }).catch(() => undefined)
         // The tab is tracked in memory; clearing the creation marker must not hold the answer past the budget.
         await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
         if (url === "about:blank") await waitUntilLoaded(tab.id, deps.log, deadline)
@@ -194,6 +192,9 @@ export function createRelayCommands(deps: {
       }
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))
+        return {}
+      case "tabs.keepOpen":
+        TabCleanup.keepOpen(number(params, "tabId"), params?.keepOpen === true)
         return {}
       case "tabs.group":
         return {
@@ -287,7 +288,6 @@ export function createRelayCommands(deps: {
           ...(fixed.agentWindow === "current" || fixed.agentWindow === "separate"
             ? { agentWindow: fixed.agentWindow }
             : {}),
-          ...(fixed.cursor === "off" || fixed.cursor === "always" ? { cursor: fixed.cursor } : {}),
           ...(fixed.humanInput === "on" || fixed.humanInput === "off" ? { humanInput: fixed.humanInput } : {}),
         }
         const named = isJsonObject(params?.browser) ? params.browser : undefined
@@ -314,30 +314,6 @@ export function createRelayCommands(deps: {
         deps.notify()
         return {}
       }
-      case "recording.start": {
-        const result = await deps.startRecording(params)
-        if (result.success === true) deps.recordingTabs.add(number(params, "tabId"))
-        return result
-      }
-      case "recording.stop":
-        deps.recordingTabs.delete(number(params, "tabId"))
-        return deps.recordingCall<OffscreenStopRecordingResult>("recording.stop", number(params, "tabId")).then((result) =>
-          result.success ? { success: true, tabId: result.tabId, duration: result.duration } : result,
-        )
-      case "recording.status": {
-        const tabId = number(params, "tabId")
-        const result = await deps.recordingCall<OffscreenStatusRecordingResult>("recording.status", tabId)
-        return {
-          isRecording: result.isRecording,
-          tabId,
-          ...(result.startedAt === undefined ? {} : { startedAt: result.startedAt }),
-        }
-      }
-      case "recording.cancel":
-        deps.recordingTabs.delete(number(params, "tabId"))
-        return deps.recordingCall<OffscreenCancelRecordingResult>("recording.cancel", number(params, "tabId")).then((result) =>
-          result.success ? { success: true } : result,
-        )
     }
   }
 

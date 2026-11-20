@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
 import { spawn, spawnSync } from "node:child_process"
 import fs from "node:fs"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { bundleCli } from "../bundle.ts"
@@ -16,7 +17,7 @@ const homes: string[] = []
 afterEach(() => {
   for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true })
 })
-// A real build, which the tests install as npm's global package (a checkout never supervises its MCP server).
+// A real build, which the tests install as npm's global package.
 const build = fs.mkdtempSync(path.join(os.tmpdir(), "browse-takeover-build-"))
 beforeAll(() => bundleCli({ outdir: build, version: "0.0.1" }), 30_000)
 afterAll(() => fs.rmSync(build, { recursive: true, force: true }))
@@ -61,12 +62,8 @@ function privateFiles(oldData: string): Record<string, string> {
     "browser-tokens.json": JSON.stringify({ "browser-key": { token: "t".repeat(43), pairedAt: 1 } }),
     "extension-pairing": "pairing-code\n",
     "pairing-codes.json": JSON.stringify({ codes: [{ key: "k", expiresAt: 1 }], failures: 0 }),
-    "secrets/github.json": JSON.stringify({ profile: "private", value: "\u00e9\u0000bytes" }),
-    "site-secrets/kept.json": JSON.stringify({ name: "kept", password: "p@ss" }),
-    "site-secrets/deleted.json": JSON.stringify({ name: "deleted", password: "gone" }),
   }
   for (const [relative, text] of Object.entries(files)) write(path.join(oldData, relative), text, 0o600)
-  for (const folder of ["secrets", "site-secrets"]) fs.chmodSync(path.join(oldData, folder), 0o700)
   return files
 }
 
@@ -77,8 +74,14 @@ function expectPrivateFilesIn(home: string, files: Record<string, string>) {
     expect(fs.readFileSync(file, "utf8"), relative).toBe(text)
     if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777, relative).toBe(0o600)
   }
-  if (process.platform !== "win32")
-    for (const folder of ["secrets", "site-secrets"]) expect(fs.statSync(path.join(home, ".local", "share", "browse", folder)).mode & 0o777, folder).toBe(0o700)
+}
+
+/** A free port outside browse's real relay range, so no test here can touch 19988–19997. */
+async function freePortOutsideBrowseRange(): Promise<number> {
+  for (;;) {
+    const port = await freePort()
+    if (port < 19988 || port > 19997) return port
+  }
 }
 
 describe("taking over the old self-managed runtime", () => {
@@ -169,32 +172,42 @@ describe("taking over the old self-managed runtime", () => {
     }
   }, 60_000)
 
-  test("an agent's running shim moves its session onto the current install, which then follows the next update itself", async () => {
-    const { home, shim, packageDir, runtime } = oldRuntimeHome(homes)
+  test("an agent's running shim moves its session onto the current install, which stays until the agent restarts it", async () => {
+    const { home, oldData, shim, packageDir, runtime } = oldRuntimeHome(homes)
     installBuild(packageDir, runtime.version)
-    // No relay: the shim and the supervisor swap after a few checks find none, and tools/call answers without one.
+    // No relay: the shim swaps after a few checks find none, and tools/call answers without one.
     const mcp = mcpStdio({
       home,
       port: await freePort(),
       command: [node, shim],
-      env: { OPENCODE_BROWSER_HOME: undefined, OPENCODE_BROWSER_CLIENT_PID: undefined, OPENCODE_BROWSER_MCP_DIRECT: undefined, OPENCODE_BROWSER_MCP_SESSION: undefined },
+      env: { OPENCODE_BROWSER_HOME: undefined, OPENCODE_BROWSER_CLIENT_PID: undefined, OPENCODE_BROWSER_MCP_SESSION: undefined },
     })
-    const call = () => mcp.request("tools/call", { name: "secrets_list", arguments: {} })
+    const call = () => mcp.request("tools/call", { name: "status", arguments: {} })
     try {
       expect((await within(10_000, mcp.request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } }), "initialize")).result?.label).toBe("0.0.15-dev.108")
       mcp.notify("notifications/initialized")
       adoptLegacyRuntime(legacyRuntime(home), runtime)
-      expect((await within(15_000, call(), "a tools/call after the takeover")).result?.isError).toBe(false)
-      // The current install supervises its own server: one server runs from the package, and a later update swaps it.
-      expect(await until(() => serversUnder(packageDir).length === 1)).toBe(true)
-      const [first] = serversUnder(packageDir)
+      expect((await within(15_000, call(), "a tools/call after the takeover")).result).toBeDefined()
+      // The current install serves directly: one MCP process runs from the forwarder, with no supervisor above it.
+      const forwarder = path.join(oldData, "runtime", "versions", runtime.version, "node_modules", "@opencode", "browse", "dist", "cli.mjs")
+      expect(await until(() => serversUnder(forwarder).length === 1)).toBe(true)
+      const first = serversUnder(forwarder)[0]!
+      // A later update replaces the package in place; the running server keeps its old code until the agent restarts it.
       installBuild(packageDir, "0.0.16-dev.131")
-      expect((await within(15_000, call(), "a tools/call during the next update")).result?.isError).toBe(false)
-      expect(await until(() => serversUnder(packageDir).length === 1 && serversUnder(packageDir)[0] !== first)).toBe(true)
-      expect((await within(5_000, call(), "a tools/call after the next update")).result?.isError).toBe(false)
+      await Bun.sleep(1_500)
+      expect(serversUnder(forwarder)).toEqual([first])
+      expect((await within(5_000, call(), "a tools/call after the next update")).result).toBeDefined()
+      expect(serversUnder(forwarder)).toEqual([first])
     } finally {
       mcp.close()
-      for (const pid of serversUnder(home)) process.kill(pid)
+      for (const pid of serversUnder(home)) {
+        try {
+          process.kill(pid)
+        } catch (error) {
+          // The server may exit between the ps listing and the kill.
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+        }
+      }
     }
   }, 60_000)
 
@@ -210,7 +223,7 @@ describe("taking over the old self-managed runtime", () => {
     expect(env.OPENCODE_BROWSER_HOME).toBeUndefined()
   })
 
-  test("site secrets, pairings and tokens arrive in the new folders byte for byte, still private", async () => {
+  test("pairings and tokens arrive in the new folders byte for byte, still private", async () => {
     const { home, oldData, runtime } = oldRuntimeHome(homes)
     const files = privateFiles(oldData)
     const env: NodeJS.ProcessEnv = { OPENCODE_BROWSER_HOME: oldData, OPENCODE_BROWSER_PORT: String(await freePort()) }
@@ -230,12 +243,12 @@ describe("taking over the old self-managed runtime", () => {
     const next: NodeJS.ProcessEnv = {}
     settleLegacyHome(next, legacyRuntime(home))
     expect(next.OPENCODE_BROWSER_HOME).toBe(oldData)
-    // Meanwhile the user deletes a site secret, which the old relay still serves from the old folder.
-    fs.rmSync(path.join(oldData, "site-secrets", "deleted.json"))
-    delete files["site-secrets/deleted.json"]
+    // Meanwhile the user revokes a browser, which the old relay still serves from the old folder.
+    fs.rmSync(path.join(oldData, "browser-tokens.json"))
+    delete files["browser-tokens.json"]
     expect(await prepareLegacyTakeover(legacyRuntime(home), { install: runtime, env: { OPENCODE_BROWSER_HOME: oldData, OPENCODE_BROWSER_PORT: port }, home })).toBe(true)
     expect(await withoutHomeOverride(() => commitLegacyTakeover())).toBe(true)
-    expect(fs.existsSync(path.join(home, ".local", "share", "browse", "site-secrets", "deleted.json"))).toBe(false)
+    expect(fs.existsSync(path.join(home, ".local", "share", "browse", "browser-tokens.json"))).toBe(false)
     expectPrivateFilesIn(home, files)
   })
 
@@ -274,5 +287,54 @@ describe("taking over the old self-managed runtime", () => {
       expect(migrateLegacy(home, takenOver + 11 * 60_000).removed).toEqual([oldData])
       expect(fs.existsSync(oldData)).toBe(false)
     })
+  })
+
+  test("an unpinned relay on a free port takes the old runtime over", async () => {
+    const { home, oldData, runtime } = oldRuntimeHome(homes)
+    const env: NodeJS.ProcessEnv = { OPENCODE_BROWSER_HOME: oldData }
+    // Nothing answers and nothing is bound: the relay can start here, so the takeover must go ahead.
+    expect(await prepareLegacyTakeover(legacyRuntime(home), {
+      install: runtime,
+      env,
+      home,
+      relayPort: await freePortOutsideBrowseRange(),
+      pinned: false,
+    })).toBe(true)
+    expect(env.OPENCODE_BROWSER_HOME).toBeUndefined()
+  })
+
+  test("an unpinned relay only lets a definite non-browse listener through, never a slow or silent one", async () => {
+    const { home, oldData, runtime } = oldRuntimeHome(homes)
+    // Playwriter and friends answer HTTP, just not browse's /version: the relay can fall back (relay/port.ts), so a
+    // takeover must go ahead rather than being blocked by whatever holds the port.
+    using other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("Not Found", { status: 404 }) })
+    const env: NodeJS.ProcessEnv = { OPENCODE_BROWSER_HOME: oldData }
+    expect(await prepareLegacyTakeover(legacyRuntime(home), {
+      install: runtime,
+      env,
+      home,
+      relayPort: other.port!,
+      pinned: false,
+    })).toBe(true)
+    expect(env.OPENCODE_BROWSER_HOME).toBeUndefined()
+
+    // A port that accepts but never answers HTTP is a doubt: takeover waits, exactly as for a busy one.
+    const { home: silentHome, oldData: silentData, runtime: silentRuntime } = oldRuntimeHome(homes)
+    const silent = net.createServer((socket) => socket.on("data", () => undefined))
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve))
+    const silentPort = (silent.address() as net.AddressInfo).port
+    try {
+      const silentEnv: NodeJS.ProcessEnv = { OPENCODE_BROWSER_HOME: silentData }
+      expect(await prepareLegacyTakeover(legacyRuntime(silentHome), {
+        install: silentRuntime,
+        env: silentEnv,
+        home: silentHome,
+        relayPort: silentPort,
+        pinned: false,
+      })).toBe(false)
+      expect(silentEnv.OPENCODE_BROWSER_HOME).toBe(silentData)
+    } finally {
+      silent.close()
+    }
   })
 })

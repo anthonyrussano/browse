@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // browse: one command for setup, updates and driving the browser.
 //   Setup (setup.ts): install, extension, pair, uninstall. Updating (update.ts): update.
-//   Driving the browser (cli.ts): serve, relay, execute, session, network, secrets, recording, journal,
-//   doctor, skill, mcp, status. The relay is the local server agents use; the extension connects to it.
+//   Driving the browser (cli.ts): serve, relay, execute, session, network, recording, journal,
+//   mcp, status. The relay is the local server agents use; the extension connects to it.
 // `browse mcp` runs the MCP server over stdio (as does the bundle invoked as `opencode-browser-mcp`).
 import path from "node:path"
+import { agentHelp } from "./agent-guide.ts"
 import { legacyRootsLeft, legacyRuntime, legacyRuntimeActive, settleLegacyHome } from "./setup/legacy.ts"
 
 const embeddedVersion = globalThis.__OPENCODE_BROWSER_VERSION__
@@ -14,7 +15,7 @@ const args = process.argv.slice(3)
 const invokedAs = path.basename(process.argv[1] ?? "")
 // Setup commands and update run before the Effect CLI parses arguments (below), so they would act on --help instead of
 // printing it. This mirrors the help check in cli.ts's quiet-JSON handling, but stops at `--`: everything after it belongs
-// to another program (browse secrets run prod -- mytool --help), so it is not a help request for browse.
+// to another program, so it is not a help request for browse.
 const separator = args.indexOf("--")
 const options = separator === -1 ? args : args.slice(0, separator)
 const askedForHelp = command === "--help" || command === "-h" || options.some((arg) => arg === "--help" || arg === "-h")
@@ -28,6 +29,26 @@ const oldRuntime = legacyRuntime()
 const takingOver = command === "serve" && !askedForHelp && legacyRuntimeActive(oldRuntime) &&
   (await import("./setup/legacy-runtime.ts").then((module) => module.prepareLegacyTakeover(oldRuntime)).catch(() => false))
 if (!takingOver) settleLegacyHome(process.env, oldRuntime)
+
+// Credentials left by removed features (site secrets, captured secret profiles) are deleted on every start.
+if (command !== "--version" && command !== "-v" && !askedForHelp && !takingOver) {
+  const { removeStoredSecrets } = await import("./setup/remove-stored-secrets.ts")
+  removeStoredSecrets()
+}
+
+// A serve relay says in its log when it is asked to exit. A silent exit is the one thing an operator cannot
+// diagnose, and the signal handlers Effect installs later exit the process.
+if (command === "serve" && !askedForHelp) {
+  const { relayLog } = await import("./relay/log.ts")
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.prependOnceListener(signal, () => {
+      relayLog("relay.signal", { signal, pid: process.pid })
+      // Adding a listener replaces Node's default exit. Effect installs its own handler later; if a signal lands
+      // before that, no one else will end the process, so exit here instead of swallowing it.
+      if (process.listenerCount(signal) === 0) process.exit(signal === "SIGINT" ? 130 : 143)
+    })
+  }
+}
 
 // Earlier layouts (~/.browse, and the old opencode-browser data root) move to the XDG folders on the first run.
 // opencode briefly shows the update, and no other command pays for the import.
@@ -44,10 +65,6 @@ if (command !== "--version" && command !== "-v" && !askedForHelp && !takingOver 
 if (command === "--version" || command === "-v") {
   const opencodeBrowserVersion = embeddedVersion ?? (await import("./version.ts")).opencodeBrowserVersion
   process.stdout.write(`${opencodeBrowserVersion}\n`)
-} else if (command === "mcp" && process.env.OPENCODE_BROWSER_MCP_DIRECT !== "1" && (await import("./mcp/supervisor.ts")).supervisesMcp()) {
-  // An installed binary or npm global package: supervise the server so updates swap it (mcp/supervisor.ts).
-  const { runBinaryMcp } = await import("./mcp/supervisor.ts")
-  await runBinaryMcp(process.argv.slice(3))
 } else if (invokedAs === "opencode-browser-mcp" || (command === "mcp" && process.argv.length === 3)) {
   const { NodeRuntime } = await import("@effect/platform-node")
   const { defaultTeardown } = await import("effect/Runtime")
@@ -73,7 +90,8 @@ if (command === "--version" || command === "-v") {
   runMcpServer.pipe(NodeRuntime.runMain({
     teardown: (exit, onExit) =>
       defaultTeardown(exit, (code) => {
-        if (stdinGone && !signalled && code === 130) return process.exit(0)
+        // A client that paused reading leaves answers buffered in stdout; write them out before exiting.
+        if (stdinGone && !signalled && code === 130) return void process.stdout.write("", () => process.exit(0))
         onExit(code)
       }),
   }))
@@ -112,12 +130,13 @@ if (command === "--version" || command === "-v") {
   update [--check]               Update now: rerun whatever installed browse (the install script for a binary
                                  install, npm install -g for an npm one); --check only says whether there's an
                                  update. A git clone pulls the newer commits and runs setup again.
-  uninstall [--yes]              Remove everything install set up (--yes skips confirming that stored
-                                 secret profiles and site secrets are deleted)
+  uninstall                      Remove everything install set up
 
 browse keeps its files in $XDG_CONFIG_HOME/browse, $XDG_DATA_HOME/browse, $XDG_STATE_HOME/browse and
 $XDG_CACHE_HOME/browse (defaults under ~/.config, ~/.local/share, ~/.local/state and ~/.cache), and the
 executable in ~/.local/bin (or $XDG_BIN_HOME).
+
+${agentHelp}
 
 `)
   }

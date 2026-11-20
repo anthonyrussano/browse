@@ -30,22 +30,30 @@ if (__OPENCODE_BROWSER_TEST_HOOKS__)
   Object.assign(globalThis, { __opencodeBrowserTest: { toolbarClick: (tabId: number) => agents.attachTab(tabId) } })
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name !== STATUS_PORT || port.sender?.id !== chrome.runtime.id) return
+  // Only this extension's own pages may drive the relay: a content script in a page shares our extension id, but its
+  // sender URL is the page's, not chrome-extension://<id>/.
+  const sender = port.sender
+  const origin = `chrome-extension://${chrome.runtime.id}`
+  const page = sender?.id === chrome.runtime.id &&
+    sender.url?.startsWith(`${origin}/`) === true &&
+    (sender.origin === undefined || sender.origin === origin || sender.origin === `${origin}/`)
+  if (port.name !== STATUS_PORT || !page) return
   pages.add(port)
   port.onDisconnect.addListener(() => pages.delete(port))
   port.onMessage.addListener((message: FromStatusPage) => {
+    if (typeof message !== "object" || message === null) return
     if (message.type === "agents.reconnect") agents.reconnect()
     if (message.type === "tabs.cleanup") void TabCleanup.cleanup({ minutes: 0 })
     if (message.type === "autoUpdate.set") agents.setAutoUpdate(message.mode)
-    if (message.type === "pairing.link") void agents.pairLink(message.code).then((ok) => post(port, { type: "pairing.link.result", ok }))
+    if (message.type === "pairing.link")
+      void agents.pairLink(message.code, message.port).then((ok) => post(port, { type: "pairing.link.result", ok }))
     if (message.type === "relay.connect")
       void agents.connectTo(message.address, message.code).then((result) => post(port, { type: "relay.result", ...result }))
   })
   post(port, { type: "agents", state: agents.state() })
 })
 
-// Content scripts (page status, handoffs) and the recording document talk to the relay link; extension pages ask
-// it for diagnostics.
+// Content scripts (page status, handoffs) talk to the relay link; extension pages ask it for diagnostics.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const relay = agents.runtimeMessage(message, sender, sendResponse)
   if (relay !== undefined) return relay
@@ -91,7 +99,7 @@ async function updateBadges(tabs?: chrome.tabs.Tab[]) {
         .setBadgeBackgroundColor({ tabId: tab.id, color: BADGE_COLORS[badge?.text ?? ""] ?? BADGE_COLORS.default })
         .catch(() => undefined)
       await chrome.action
-        .setTitle({ tabId: tab.id, title: badge?.title ?? "browse · Click to let agents use this tab" })
+        .setTitle({ tabId: tab.id, title: badge?.title ?? "OpenCode Browse · Click to let agents use this tab" })
         .catch(() => undefined)
     }),
   )

@@ -14,10 +14,10 @@ Let your coding agent use your real browser: open and drive tabs, take screensho
 **Description:**
 browse lets your coding agent use your real browser: OpenCode, Claude Code, Codex, Cursor or any agent that supports MCP.
 
-- Agents open their own tabs in the background, together in one "Agents" group at the start of your tab strip, so they stay out of your way. Prefer a separate window, a group per session or no groups? Change it in browse's settings. Idle agent tabs close by themselves after 10 minutes, or the time you set.
+- Agents open their own tabs in the background, together in one "Agents" group at the start of your tab strip, so they stay out of your way. Prefer a separate window, a group per task or no groups? Change it in browse's settings. Idle agent tabs close by themselves after 10 minutes, or the time you set.
 - Want an agent to use a tab you already have open? Click the toolbar button on it. Click again to take it back, even while the agent is working.
 - Hand off when it's your turn: logins, 2FA, passkeys and payments stay with you, then the agent continues.
-- Agents use Playwright, take screenshots, capture network traffic and record the tab when you ask. Recordings show only the page.
+- Agents click, type, read pages, take screenshots, capture network traffic and record the tab when you ask. Recordings show only the page.
 
 Set it up once: ask your agent to set up browse, or run
 curl -fsSL https://opencode.ai/browse/install | bash
@@ -33,9 +33,8 @@ Let the user's AI coding agent (through browse running on their computer) use th
 **Permission justifications:**
 - `debugger`: Lets the user's coding agent drive tabs it opened or the user shared (click, type, navigate, screenshot, read the page), the same as browser automation tools. The toolbar badge shows which tabs are in use.
 - `tabs`, `tabGroups`: Open and list tabs for the agent, and group the agent's tabs so the user can see them.
-- `storage`: Remember which tabs agents opened, the agent tab groups and window, the user's settings from browse's settings page (where agent tabs open and how they're grouped, when idle ones close, the agent cursor, human-like input, handoff notifications), and the pairing code the user entered.
+- `storage`: Remember which tabs agents opened, the agent tab groups and window, the user's settings from browse's settings page (where agent tabs open and how they're grouped, when idle ones close, whether their tabs are muted, human-like input, handoff notifications), and the pairing code the user entered.
 - `alarms`: Keep the connection to the user's browse relay alive, reconnect, and close agent tabs left idle.
-- `offscreen`, `tabCapture`: Record a tab when the user asks an agent for a screen recording.
 - `scripting`: Add the extension's handoff card only to tabs agents use (not to every page), so the user can finish a login or payment step and hand the tab back.
 - `webNavigation`: Notice when an agent's click opens a new tab or popup, so it joins the agent's tab group (and the agent's own window, if the user chose one), the user's current tab stays in front, and it closes with the agent's other tabs.
 - `notifications`: Tell the user an agent needs them while it records a tab (a recording must not show the in-page card), or on every handoff if the user chose that in browse's settings. Clicking the notification shows the tab. When notifications are turned off, the card is shown instead. Used for nothing else.
