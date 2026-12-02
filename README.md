@@ -356,7 +356,7 @@ when it starts: it stops after 30 minutes without use, or run `browse restart` f
 | `OPENCODE_BROWSER_AGENT_WINDOW=separate` | Open agent tabs in a separate window (`current`: in yours), overriding the options page; labelled tabs no longer follow their label's window |
 | `OPENCODE_BROWSER_HUMAN_INPUT=0` | Send input at full speed; overrides the options page |
 | `OPENCODE_BROWSER_IDLE_TAB_TTL_MS=600000` | Idle close time for tabs in browsers browse drives directly, or an extension too old to have the setting (`0`: never). Agent and lent tabs in the extension follow the idle close setting |
-| `OPENCODE_BROWSER_AUTO_UPDATE=notify` | Only tell about new versions (`off`: check, but never install or tell; `on`: install them, the default) |
+| `OPENCODE_BROWSER_AUTO_UPDATE=notify` | Only tell about new versions (`off`: check, but never install or tell; `on`: install them, the default). **Fork note:** if you install or symlink a local checkout build at `~/.local/bin/browse`, `browse` detects it as a standalone binary install (`Updates: automatic`) rather than a checkout build; set `OPENCODE_BROWSER_AUTO_UPDATE=off` (or `notify`) and run `browse restart` so upstream releases do not overwrite your fork binary/symlink |
 | `OPENCODE_BROWSER_DISABLE_HANDOFF=0` | Enable human handoffs. By default, `handoff` and `demonstrate` return immediately with a warning, a scripted handoff skips its `start` callback, and challenge guidance allows the agent to attempt an interactive challenge. Set this on the relay before it starts. |
 | `OPENCODE_BROWSER_CHALLENGE_WAIT_MS=15000` | How long to wait for a bot check the browser clears by itself |
 | `OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS=30000` | How long the relay waits for the extension to answer a command |
