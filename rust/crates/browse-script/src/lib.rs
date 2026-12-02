@@ -27,27 +27,12 @@ pub fn tools(others: &[Arc<dyn Tool>]) -> Vec<Arc<dyn Tool>> {
 
 pub const NAME: &str = "execute";
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
-const STATE_KEY: &str = "browse-script/state";
 const MAX_STATE: usize = 1024 * 1024;
 const MAX_RESULT_CHARS: usize = 100_000;
 const MAX_IMAGES: usize = 20;
 
-/// A tool's failure the agent can act on (used by the shared files rules).
-#[derive(Debug)]
-pub(crate) struct UserError(pub String);
-
-impl std::fmt::Display for UserError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UserError {}
-
-macro_rules! bail_user {
-    ($($arg:tt)*) => { return Err(anyhow::Error::new($crate::UserError(format!($($arg)*)))) };
-}
-pub(crate) use bail_user;
+#[derive(Clone)]
+struct ScriptState(Arc<tokio::sync::Mutex<String>>);
 
 struct ExecuteTool {
     tools: Arc<HashMap<String, Arc<dyn Tool>>>,
@@ -56,7 +41,7 @@ struct ExecuteTool {
 pub const DESCRIPTION: &str = "Run JavaScript that drives the browser: the user's real Chrome-family browser, through the browse extension. The code is an async function body (a single expression is returned; `return` a value to get it back) running in a small sandboxed JavaScript engine on the relay: no Node, no require/import, no fs, process or fetch (fetch belongs to the page: use page.evaluate). Synchronous code stops after about 2 seconds without an await. The result has the returned value (JSON, or the string as is), console output, warnings, and what happened to the page (URL changes, navigations, handoffs, a bot challenge: follow the warning for the relay's handoff mode and never retry-loop a blocked site). Return a screenshot (`return await page.screenshot()`) to see it. Tabs are the handle: without `tab`, `page.goto(url)` opens a new tab; the result starts with `tab: <id>`, which you pass as `tab` to the next execute to continue there (with the same `state`). Close tabs you opened when you're done (`page.close()`).";
 
 const CODE_DESCRIPTION: &str = "JavaScript (an async function body). Globals:
-- page: a Playwright-style Page for the tab passed as `tab`; without one it has no tab until its first goto(url), which opens a new tab. goto(url, {waitUntil, timeout}), url(), title(), content(), evaluate(fn | string, arg), $eval/$$eval, waitForTimeout/Selector/URL/LoadState/Function, click/fill/type/press/hover/selectOption/check/uncheck(selector, ...), locator(selector), getByRole/Text/Label/Placeholder/TestId/AltText/Title, frameLocator, keyboard.press/type, mouse.click/move/wheel, screenshot({path, fullPage}), goBack/goForward/reload, setViewportSize, close(). Locators: click, dblclick, fill, clear, type, pressSequentially, press, hover, check, uncheck, selectOption, setInputFiles, textContent, innerText, innerHTML, inputValue, getAttribute, isVisible/Hidden/Checked/Enabled/Disabled, count, all, first, last, nth, filter, locator, getBy*, waitFor, evaluate, evaluateAll, allTextContents, boundingBox, screenshot, dragTo. Selectors are CSS or Playwright selectors (role=button[name=\"Save\"], text=Sign in, >> nth=0, iframe >> frame >> ...). Locators are strict: one element.
+- page: a Playwright-style Page for the tab passed as `tab`; without one it has no tab until its first goto(url), which opens a new tab. goto(url, {waitUntil, timeout}), url(), title(), content(), evaluate(fn | string, arg), $eval/$$eval, waitForTimeout/Selector/URL/LoadState/Function, click/fill/type/press/hover/selectOption/check/uncheck(selector, ...), locator(selector), getByRole/Text/Label/Placeholder/TestId/AltText/Title, frameLocator, keyboard.press/type, mouse.click/move/wheel, screenshot({path, fullPage}), goBack/goForward/reload, setViewportSize, close(). Locators: click, dblclick, fill, clear, type, pressSequentially, press, hover, check, uncheck, selectOption, setInputFiles, textContent, innerText, innerHTML, inputValue, getAttribute, isVisible/Hidden/Checked/Enabled/Disabled, count, all, first, last, nth, filter, locator, getBy*, waitFor, evaluate, evaluateAll, allTextContents, boundingBox, screenshot, dragTo. Selectors are CSS or Playwright selectors (role=button[name=\"Save\"], text=Sign in, >> nth=0, iframe >> frame >> ...). Locators are strict: one element. setInputFiles takes paths, { name, buffer } with bytes, or { name, data } with base64 for files not on this machine.
 - context.newPage() (a new tab), context.pages() (the tabs this execute works in and their popups); browser.contexts().
 - snapshot(options?) → a compact outline with refs (options: find, diff, delta, interactive, within, mode: \"aria\"); ref(\"e12\") → a locator for a snapshot ref. Prefer snapshot + ref over guessing selectors.
 - handoff(message, {timeoutMs?, start?}) when only the user can proceed (login, 2FA, captcha, payment); demonstrate(message) to watch the user do a flow.
@@ -82,6 +67,7 @@ impl Tool for ExecuteTool {
                 "required": ["code"],
                 "additionalProperties": false,
             }),
+            output_schema: None,
         }
     }
 
@@ -158,7 +144,7 @@ impl Tool for ExecuteTool {
 
 /// The tab's execute slot: its `state` as JSON, locked while an execute runs in the tab.
 async fn state_slot(ctx: &ToolContext, tab: TabId) -> anyhow::Result<Arc<tokio::sync::Mutex<String>>> {
-    Ok(ctx.state(tab).await?.get_or_insert(STATE_KEY, || Arc::new(tokio::sync::Mutex::new("{}".to_string()))).await)
+    Ok(ctx.state(tab).await?.get_or_insert(|| ScriptState(Arc::new(tokio::sync::Mutex::new("{}".to_string())))).await.0)
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -208,6 +194,23 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
         parts.push(format!("tab: {tab}{also}"));
     }
     parts.push(head);
+    let mut attached_images = Vec::new();
+    let mut dropped_returned = 0;
+    for id in images {
+        if attached_images.len() >= MAX_IMAGES {
+            break;
+        }
+        if let Some(image) = outcome.images.get(id) {
+            attached_images.push(Content::Image { data: image.data.clone(), mime_type: image.mime_type.clone() });
+        } else if outcome.images.was_evicted(id) {
+            dropped_returned += 1;
+        }
+    }
+    if dropped_returned > 0 {
+        warnings.push(format!(
+            "{dropped_returned} earlier returned image(s) were evicted from memory after exceeding the per-execute image buffer"
+        ));
+    }
     if !warnings.is_empty() {
         parts.push(format!("Warnings:\n{}", warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")));
     }
@@ -222,17 +225,8 @@ fn render(outcome: host::Outcome, mut warnings: Vec<String>, tab: Option<TabId>,
         parts.push(format!("Console:\n{}", clip(&lines.join("\n"), 20_000)));
     }
     let mut content = vec![Content::Text { text: parts.join("\n\n") }];
-    let mut attached = 0;
-    for id in images {
-        if attached >= MAX_IMAGES {
-            break;
-        }
-        if let Some(image) = outcome.images.get(id) {
-            content.push(Content::Image { data: image.data.clone(), mime_type: image.mime_type.clone() });
-            attached += 1;
-        }
-    }
-    ToolOutput { content, is_error }
+    content.extend(attached_images);
+    ToolOutput { content, is_error, structured_content: None }
 }
 
 fn aftermath_line(after: &host::Aftermath) -> Option<String> {

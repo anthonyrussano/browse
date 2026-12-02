@@ -30,7 +30,7 @@ use crate::port::{self, RelayState};
 use crate::protocol::{EXTENSION_PROTOCOL_VERSION, MIN_EXTENSION_PROTOCOL_VERSION, PAIRING_SCHEME};
 use crate::relay::{AutoUpdateStatus, InFlight, Relay, RelayConfig};
 use crate::rlog;
-use crate::util::secrets_equal;
+use crate::secrets::secrets_equal;
 
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -49,6 +49,17 @@ pub struct ServeOptions {
     pub handoffs_disabled: bool,
     /// Test-only: the ports an unpinned relay tries.
     pub port_candidates: Option<Vec<u16>>,
+    /// Where to look for Firefox-family apps, for `nextStep`. The default looks at this computer, except in this
+    /// crate's tests and with OPENCODE_BROWSER_FIREFOX_DISCOVERY=0.
+    pub firefox: Option<crate::firefox::Discovery>,
+    /// The Chrome-family browsers here with browse enabled, to name a local browser that says it is Chrome (Helium
+    /// does, on purpose). None: the extension's word is kept.
+    pub installed: Option<crate::relay::InstalledBrowsers>,
+}
+
+fn default_firefox() -> Option<crate::firefox::Discovery> {
+    let off = matches!(std::env::var("OPENCODE_BROWSER_FIREFOX_DISCOVERY").as_deref().map(str::trim), Ok("0" | "false" | "off"));
+    (!cfg!(test) && !off).then(crate::firefox::Discovery::system)
 }
 
 impl Default for ServeOptions {
@@ -61,6 +72,8 @@ impl Default for ServeOptions {
             auto_update: None,
             handoffs_disabled: browse_core::handoffs_disabled(),
             port_candidates: None,
+            firefox: default_firefox(),
+            installed: None,
         }
     }
 }
@@ -158,7 +171,7 @@ fn relay_host(paths: &Paths) -> IpAddr {
 /// Binds the relay and starts serving in the background.
 pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::Result<RelayHandle> {
     let paths = options.paths.clone();
-    crate::util::tune_allocator();
+    crate::host::tune_allocator();
     crate::log::set_path(paths.relay_log());
     crate::secrets::remove_stored_secrets(&paths);
     let configured = options.port.unwrap_or_else(port::configured_port);
@@ -176,6 +189,8 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
         build_id: options.build_id.clone(),
         auto_update: options.auto_update.clone(),
         handoffs_disabled: options.handoffs_disabled,
+        firefox: options.firefox.clone(),
+        installed: options.installed.clone(),
     })?;
     *relay.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
     let state = RelayState { port: addr.port(), configured_port: configured, pid: std::process::id(), instance_id: relay.instance_id.clone(), started_at: relay.started_at.clone() };
@@ -188,9 +203,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     let _ = port::write_last_port(&paths, configured, addr.port());
     // Sessions are gone: tabs are the handle, and their registry replaces the session catalog.
     let _ = std::fs::remove_file(paths.legacy_session_catalog(configured));
-    for entry in crate::registry::load(&paths.tab_registry(configured)) {
-        relay.st().restorable.insert(entry.target_id.clone(), entry);
-    }
+    relay.st().load_restorable(crate::registry::load(&paths.tab_registry(configured)));
     relay.ready.store(true, Ordering::SeqCst);
     rlog!(
         "relay.ready",
@@ -200,6 +213,9 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
     );
     crate::watchdog::spawn(&relay);
     let task = tokio::spawn(run(relay.clone(), listener));
+    // The Firefox profiles `browse firefox` connected come back by themselves while they listen.
+    let attaching = relay.clone();
+    tokio::spawn(async move { attaching.auto_attach_firefox().await });
     Ok(RelayHandle { relay, addr, task })
 }
 
@@ -236,7 +252,8 @@ async fn run(relay: Arc<Relay>, listener: TcpListener) {
         link.reject_all("Relay closed");
         link.close(1001, "Relay closed");
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Direct browsers' agent tabs close and their sessions end (each step capped), alongside the links' close.
+    tokio::join!(tokio::time::sleep(Duration::from_millis(100)), relay.shutdown_drivers());
     persister.abort();
     housekeeping.abort();
     if let Some(delay) = test_shutdown_delay() {
@@ -463,8 +480,14 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     };
     finish(match (method.as_str(), path.as_str()) {
         ("GET", "/tools") => {
-            let specs: Vec<_> = relay.tools.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().map(|t| t.spec()).collect();
-            let specs = crate::surface::tools(client.as_deref(), specs);
+            let specs: Vec<_> = relay
+                .tools
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|t| t.spec())
+                .collect();
+            let specs = crate::surface::labs(crate::surface::tools(client.as_deref(), specs), |lab| relay.lab_on_anywhere(lab));
             json_response(StatusCode::OK, &serde_json::to_value(specs).unwrap_or_default())
         }
         ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions_for_mode(client.as_deref().unwrap_or_default(), relay.handoffs_disabled) })),
@@ -513,6 +536,44 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 link.send_raw(&json!({ "id": 0, "method": "runtime.reload" }));
             }
             json_response(StatusCode::OK, &json!({ "reloaded": links.len() }))
+        }
+        // Direct protocol drivers: never MCP tools, only the token-holding CLI.
+        ("POST", "/drivers/connect") => {
+            let body = match parsed() {
+                Ok(body) => body,
+                Err(response) => return finish(*response),
+            };
+            let (status, value) = crate::drivers::connect(&relay, &body).await;
+            json_response(status, &value)
+        }
+        ("POST", "/drivers/disconnect") => {
+            let body = match parsed() {
+                Ok(body) => body,
+                Err(response) => return finish(*response),
+            };
+            let (status, value) = crate::drivers::disconnect(&relay, &body).await;
+            json_response(status, &value)
+        }
+        // `browse show`: the user brings a tab waiting on them to the front. Never an MCP tool; only a tab with a
+        // handoff waiting, so it gives an agent no way to take the user's focus.
+        ("POST", "/tabs/show") => {
+            let body = match parsed() {
+                Ok(body) => body,
+                Err(response) => return finish(*response),
+            };
+            let tab = match body.get("tab").filter(|value| !value.is_null()).map(browse_core::tab_argument) {
+                None => None,
+                Some(Ok(browse_core::TabArg::Id(tab))) => Some(tab),
+                Some(Ok(browse_core::TabArg::Chosen(name))) => match relay.resolve_chosen_tab(&name) {
+                    Ok(tab) => Some(tab),
+                    Err(error) => return finish(json_response(StatusCode::NOT_FOUND, &json!({ "error": format!("{error:#}") }))),
+                },
+                Some(Err(error)) => return finish(json_response(StatusCode::BAD_REQUEST, &json!({ "error": format!("{error:#}"), "code": "invalid-request" }))),
+            };
+            match relay.show_handoff_tab(tab).await {
+                Ok(shown) => json_response(StatusCode::OK, &shown),
+                Err((status, error)) => json_response(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), &json!({ "error": error })),
+            }
         }
         ("POST", "/shutdown") => {
             relay.stop();
@@ -632,7 +693,7 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
             let mut st = relay.st();
             let busy = st.tab_call_busy(tab) || st.chosen_reserved(chosen);
             if !busy {
-                st.chosen_calls.insert(id, tab);
+                st.calls.chosen.insert(id, tab);
             }
             busy
         };
@@ -644,10 +705,16 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
     let name = request.name.clone();
     let started = Instant::now();
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id, InFlight { tool: name.clone(), tab, since: started });
-    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move { tool.call(context, arguments).await })))));
+    let declares_output = tool.spec().output_schema.is_some();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(RELAY.scope(relay.clone(), CALL.scope(id, TOOL.scope(name.clone(), CLIENT.scope(client_pid, async move {
+        let Ok(()) = start_rx.await else { anyhow::bail!("call cancelled before start") };
+        tool.call(context, arguments).await
+    })))));
     relay.call_started(id, task.abort_handle(), client_pid, key);
+    let _ = start_tx.send(());
     let outcome = task.await;
-    let stopped = relay.st().stopped.remove(&id);
+    let stopped = relay.st().calls.stopped.remove(&id);
     let used = relay.call_finished(id);
     relay.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&id);
     let ms = started.elapsed().as_millis() as u64;
@@ -698,11 +765,38 @@ pub async fn call_tool_keyed(relay: &Arc<Relay>, request: ToolCallRequest, clien
         }
         warnings
     };
-    for warning in warnings {
+    for warning in &warnings {
         rlog!("tool.warning", tool = name.clone(), tabId = tab, warning = warning.chars().take(500).collect::<String>());
-        output.content.push(Content::Text { text: format!("Warning: {warning}") });
     }
+    if declares_output {
+        structure(&mut output);
+    }
+    add_warnings(&mut output, warnings);
     Ok(output)
+}
+
+/// A tool with an outputSchema returns its JSON object as structured content too: clients that read it (OpenCode's
+/// Code Mode) get the object itself instead of text, which a warning appended after it would make unparseable.
+fn structure(output: &mut ToolOutput) {
+    if output.is_error || output.structured_content.is_some() {
+        return;
+    }
+    let Some(Content::Text { text }) = output.content.first() else { return };
+    if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+        output.structured_content = Some(value);
+    }
+}
+
+/// Warnings go after the output as text, and into its structured content when it has some: clients that read that
+/// would never see the text.
+fn add_warnings(output: &mut ToolOutput, warnings: Vec<String>) {
+    if warnings.is_empty() {
+        return;
+    }
+    if let Some(Value::Object(structured)) = output.structured_content.as_mut() {
+        structured.insert("warnings".into(), json!(warnings));
+    }
+    output.content.extend(warnings.into_iter().map(|warning| Content::Text { text: format!("Warning: {warning}") }));
 }
 
 /// An output this big (a large eval result, a full-page screenshot) leaves freed memory worth handing back.
@@ -717,7 +811,7 @@ fn release_memory_soon() {
     tokio::spawn(async {
         // After the response is written and its buffers are gone.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = tokio::task::spawn_blocking(crate::util::release_memory).await;
+        let _ = tokio::task::spawn_blocking(crate::host::release_memory).await;
         RELEASING.store(false, Ordering::SeqCst);
     });
 }
@@ -727,11 +821,11 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
     let dead: Vec<u32> = {
         let mut st = relay.st();
         let mut alive = HashMap::new();
-        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| crate::util::process_alive(pid));
-        let mut dead: Vec<u32> = st.calls.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
+        let mut alive = |pid: u32| *alive.entry(pid).or_insert_with(|| browse_core::sys::process_alive(pid));
+        let mut dead: Vec<u32> = st.calls.running.values().filter_map(|c| c.pid).chain(st.handoffs.values().filter_map(|h| h.pid)).filter(|pid| !alive(*pid)).collect();
         dead.sort();
         dead.dedup();
-        st.clients.retain(|pid| alive(*pid));
+        st.calls.clients.retain(|pid| alive(*pid));
         dead
     };
     for pid in dead {
@@ -739,6 +833,57 @@ pub(crate) async fn sweep_clients(relay: &Arc<Relay>) {
         let stopped = relay.stop_calls_where(&message, |call| call.pid == Some(pid));
         rlog!("client.gone", pid = pid, calls = stopped);
         relay.finish_client_handoffs(pid);
+    }
+}
+
+/// The shortest idle time the extension's idleMinutes setting offers: no extension tab is reaped sooner. Keep in
+/// step with the options page's list (10 min, 30 min, 1 hour, never; src/status/settings.tsx).
+const SHORTEST_IDLE_SETTING: Duration = Duration::from_secs(10 * 60);
+
+/// How long a lent extension tab may stay idle: the browser's pushed `idleMinutes` setting (None for never),
+/// falling back to `settings.get` only for older extensions that don't push it in their `settings` event. A browser
+/// too old for `settings.get` gets `fallback`; one that isn't connected gets None.
+async fn extension_idle_ttl(relay: &Arc<Relay>, link_key: &str, fallback: Option<Duration>) -> Option<Duration> {
+    let link = relay.st().link(link_key).filter(|l| l.connected())?;
+    if let Some(ttl) = link.idle_ttl() {
+        return ttl;
+    }
+    match relay.ext_link(&link, "settings.get", Value::Null).await {
+        Ok(answer) => crate::settings::from_extension(&answer).ok().and_then(|s| crate::settings::idle_ttl(&s)),
+        Err(error) if error.to_string().contains("Invalid extension command") => fallback,
+        Err(_) => None,
+    }
+}
+
+/// Tabs the relay itself owns idle cleanup for: directly driven tabs close or release past `direct_ttl`
+/// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, None for never), and lent extension tabs detach back to the user past their
+/// browser's `idleMinutes` setting. Agent-opened extension tabs are closed by the extension's own `TabCleanup` alarm,
+/// which sees active/audible/pinned/ungrouped state in Chrome.
+pub(crate) async fn reap_idle(relay: &Arc<Relay>, direct_ttl: Option<Duration>) {
+    let shortest = direct_ttl.map_or(SHORTEST_IDLE_SETTING, |ttl| ttl.min(SHORTEST_IDLE_SETTING));
+    let mut ttls: HashMap<String, Option<Duration>> = HashMap::new();
+    let mut idle = Vec::new();
+    for candidate in relay.idle_candidates().into_iter().filter(|c| c.idle >= shortest) {
+        let ttl = if candidate.direct {
+            direct_ttl
+        } else if let Some(ttl) = ttls.get(&candidate.link_key) {
+            *ttl
+        } else {
+            let ttl = extension_idle_ttl(relay, &candidate.link_key, direct_ttl).await;
+            ttls.insert(candidate.link_key.clone(), ttl);
+            ttl
+        };
+        if ttl.is_some_and(|ttl| candidate.idle >= ttl) {
+            idle.push((candidate.tab, candidate.owner, candidate.direct));
+        }
+    }
+    for (tab, owner, direct) in idle {
+        rlog!("tab.reaped", tabId = tab, owner = owner.name());
+        if direct {
+            let _ = relay.close_or_release_why(tab, "idle").await;
+        } else {
+            let _ = relay.detach_tab(tab, "idle").await;
+        }
     }
 }
 
@@ -771,18 +916,9 @@ async fn housekeeping(relay: Arc<Relay>) {
                 });
             }
         }
-        if let Some(ttl) = relay.idle_tab_ttl.filter(|_| now - last_reap >= Duration::from_secs(60)) {
+        if now - last_reap >= Duration::from_secs(60) {
             last_reap = now;
-            // Tabs no call used for the idle TTL: an agent's closes, a lent one goes back to the user.
-            let idle: Vec<(i64, crate::relay::Owner)> = relay.idle_tabs(ttl);
-            for (tab, owner) in idle {
-                rlog!("tab.reaped", tabId = tab, owner = owner.name());
-                if owner == crate::relay::Owner::User {
-                    let _ = relay.detach_tab(tab, "idle").await;
-                } else if relay.ext_tab(tab, "tabs.remove", json!({})).await.is_ok() {
-                    relay.remove_tab(tab, crate::tabs::Release { gone: true, ..Default::default() }, "idle");
-                }
-            }
+            reap_idle(&relay, relay.idle_tab_ttl).await;
         }
         if now - last_orphans >= Duration::from_secs(5) {
             last_orphans = now;
@@ -791,10 +927,52 @@ async fn housekeeping(relay: Arc<Relay>) {
         if now - last_memory >= Duration::from_secs(60) {
             last_memory = now;
             release_memory_soon();
-            if let Some(bytes) = crate::util::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
+            if let Some(bytes) = crate::host::resident_bytes().filter(|b| *b >= 256 * 1024 * 1024) {
                 let tabs = relay.st().tabs.len();
                 rlog!("relay.memory", rssMb = bytes / (1024 * 1024), tabs = tabs);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+
+    #[test]
+    fn json_objects_become_structured_content() {
+        let mut object = ToolOutput::text("{\"tab\": 3, \"url\": \"https://example.com/\"}");
+        structure(&mut object);
+        assert_eq!(object.structured_content, Some(json!({ "tab": 3, "url": "https://example.com/" })));
+        add_warnings(&mut object, vec!["went elsewhere".into()]);
+        assert_eq!(object.structured_content.as_ref().unwrap()["warnings"], json!(["went elsewhere"]));
+        for text in ["- button \"Go\" [ref=e1]", "[1, 2]", "\"x\""] {
+            let mut other = ToolOutput::text(text);
+            structure(&mut other);
+            assert!(other.structured_content.is_none(), "{text}");
+        }
+        let mut failed = ToolOutput::error("{\"outcome\": \"timeout\"}");
+        structure(&mut failed);
+        assert!(failed.structured_content.is_none());
+        let mut kept = ToolOutput { structured_content: Some(json!({ "value": 1 })), ..ToolOutput::text("1") };
+        structure(&mut kept);
+        assert_eq!(kept.structured_content, Some(json!({ "value": 1 })));
+    }
+
+    #[test]
+    fn warnings_reach_text_and_structured_content() {
+        let mut plain = ToolOutput::text("{}");
+        add_warnings(&mut plain, vec!["went elsewhere".into()]);
+        assert!(matches!(&plain.content[1], Content::Text { text } if text == "Warning: went elsewhere"));
+        assert!(plain.structured_content.is_none());
+
+        let mut structured = ToolOutput { structured_content: Some(json!({ "value": 1 })), ..ToolOutput::text("1") };
+        add_warnings(&mut structured, vec!["went elsewhere".into()]);
+        assert_eq!(structured.structured_content, Some(json!({ "value": 1, "warnings": ["went elsewhere"] })));
+        assert_eq!(structured.content.len(), 2);
+
+        let mut quiet = ToolOutput { structured_content: Some(json!({ "value": 1 })), ..ToolOutput::text("1") };
+        add_warnings(&mut quiet, Vec::new());
+        assert_eq!(quiet.structured_content, Some(json!({ "value": 1 })));
     }
 }

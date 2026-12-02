@@ -32,7 +32,7 @@ describe(disableHandoffEnvironmentVariable, () => {
     process.env[disableHandoffEnvironmentVariable] = "1"
     expect(handoffGuidance()).toContain("Handoffs are disabled")
     expect(handoffGuidance()).toContain("return immediately with a warning")
-    expect(handoffGuidance()).toContain("You can attempt to solve a captcha or challenge yourself")
+    expect(handoffGuidance()).toContain("try another source and report the block")
     expect(handoffGuidance()).toContain("Never retry-loop a blocked site")
     expect(handoffGuidance()).not.toContain('call `handoff("what the user should do")`')
   })

@@ -49,12 +49,21 @@ pub enum RpcError {
     Timeout(String),
     Remote(String),
     Closed(String),
+    /// Chrome refuses commands while another extension's frame (e.g. password manager popup) is open in the tab.
+    ProtectedUi(String),
+    /// Chrome refuses to attach the debugger to this target (e.g. a Chrome error page).
+    Unattachable(String),
 }
 
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RpcError::NotConnected(m) | RpcError::Timeout(m) | RpcError::Remote(m) | RpcError::Closed(m) => f.write_str(m),
+            RpcError::NotConnected(m)
+            | RpcError::Timeout(m)
+            | RpcError::Remote(m)
+            | RpcError::Closed(m)
+            | RpcError::ProtectedUi(m)
+            | RpcError::Unattachable(m) => f.write_str(m),
         }
     }
 }
@@ -91,7 +100,10 @@ pub struct Link {
     probing: AtomicBool,
     pub pong: Notify,
     pub human_input: Mutex<Option<bool>>,
-    pub pending_relay_settings: AtomicBool,
+    /// The Labs features the user turned on in this browser's options page (like "pdf").
+    pub labs: Mutex<HashSet<String>>,
+    /// The browser's idleMinutes setting pushed in the `settings` event (outer `None` = not pushed yet; inner `None` = never).
+    pub idle_ttl: Mutex<Option<Option<Duration>>>,
     pub announced: Mutex<HashSet<i64>>,
     pub announced_agent: Mutex<HashSet<i64>>,
     pub inventory: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -125,7 +137,7 @@ impl Link {
             protocol: info.protocol,
             capabilities: info.capabilities,
             local: info.local,
-            connected_at: crate::util::now_ms(),
+            connected_at: browse_core::time::now_ms(),
             out,
             timeouts,
             pending: Mutex::new(HashMap::new()),
@@ -139,7 +151,8 @@ impl Link {
             probing: AtomicBool::new(false),
             pong: Notify::new(),
             human_input: Mutex::new(None),
-            pending_relay_settings: AtomicBool::new(false),
+            labs: Mutex::new(HashSet::new()),
+            idle_ttl: Mutex::new(None),
             announced: Mutex::new(HashSet::new()),
             announced_agent: Mutex::new(HashSet::new()),
             inventory: Mutex::new(Vec::new()),
@@ -149,6 +162,12 @@ impl Link {
 
     pub fn supports(&self, capability: &str) -> bool {
         self.capabilities.contains(capability)
+    }
+
+    /// Whether the extension holds a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`).
+    /// An announced `keep-open` is authoritative; otherwise the extension must be new enough to handle it anyway.
+    pub fn keeps_open(&self) -> bool {
+        self.supports(protocol::CAPABILITY_KEEP_OPEN) || self.version.as_deref().is_some_and(protocol::version_keeps_open)
     }
 
     /// Paired, inventory reconciled, answering and speaking our protocol.
@@ -185,6 +204,18 @@ impl Link {
 
     pub fn human_input(&self) -> Option<bool> {
         *self.human_input.lock().unwrap()
+    }
+
+    pub fn lab_enabled(&self, lab: &str) -> bool {
+        self.labs.lock().unwrap().contains(lab)
+    }
+
+    pub fn idle_ttl(&self) -> Option<Option<Duration>> {
+        *self.idle_ttl.lock().unwrap()
+    }
+
+    pub fn set_idle_ttl(&self, ttl: Option<Duration>) {
+        *self.idle_ttl.lock().unwrap() = Some(ttl);
     }
 
     pub fn send_raw(&self, value: &Value) {

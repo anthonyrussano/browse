@@ -351,7 +351,7 @@ fn parse(spec: &ToolSpec, args: &[String]) -> anyhow::Result<ParseResult> {
 }
 
 pub fn call(name: &str, args: &[String]) -> anyhow::Result<i32> {
-    let specs = relay::specs(None);
+    let specs = relay::cli_specs();
     let Some(spec) = specs.iter().find(|s| s.name == name).or_else(|| specs.iter().find(|s| s.name == name.replace('-', "_"))) else {
         eprintln!("Unknown command or tool: {name}. Run `browse --help`.");
         return Ok(2);
@@ -407,11 +407,11 @@ mod tests {
     use serde_json::json;
 
     fn spec(schema: Value) -> ToolSpec {
-        ToolSpec { name: "t".into(), description: String::new(), input_schema: schema }
+        ToolSpec { name: "t".into(), description: String::new(), input_schema: schema, output_schema: None }
     }
 
     fn named(name: &str, schema: Value) -> ToolSpec {
-        ToolSpec { name: name.into(), description: String::new(), input_schema: schema }
+        ToolSpec { name: name.into(), description: String::new(), input_schema: schema, output_schema: None }
     }
 
     fn parse_arguments(spec: &ToolSpec, words: &[&str]) -> anyhow::Result<Map<String, Value>> {

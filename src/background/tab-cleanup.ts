@@ -10,7 +10,7 @@ import { serialQueue } from "./serial"
 // forgotten; an ungroup the relay starts itself keeps it tracked. `cleanup()` runs every few minutes from an alarm
 // and on demand (relay `tabs.cleanup`).
 
-type Tracked = { touched: number; keepOpen?: boolean }
+type Tracked = { touched: number; keepOpen?: boolean; released?: boolean }
 
 const STORAGE_KEY = "tabCleanup"
 const SESSION_KEY = "tabCleanupSession"
@@ -42,6 +42,7 @@ export function track(tabId: number, options: { keepOpen?: boolean } = {}) {
   const entry = tracked.get(tabId)
   if (entry) {
     entry.touched = Date.now()
+    entry.released = undefined
     if (options.keepOpen !== undefined) entry.keepOpen = options.keepOpen || undefined
   } else {
     tracked.set(tabId, { touched: Date.now(), ...(options.keepOpen ? { keepOpen: true } : {}) })
@@ -55,6 +56,22 @@ export function keepOpen(tabId: number, keep: boolean) {
   if (!entry) return
   entry.keepOpen = keep || undefined
   save()
+}
+
+/**
+ * Marks a tracked agent tab as intentionally detached (released by the relay, or detached when the user dismissed the
+ * debugging bar) so `closeUnattached` leaves it on the normal idle-cleanup timer instead of closing it on worker wake.
+ */
+export async function setReleased(tabId: number, released: boolean) {
+  await restore()
+  const entry = tracked.get(tabId)
+  if (!entry) return
+  const next = released || undefined
+  if (entry.released === next && !released) return
+  entry.released = next
+  if (released) entry.touched = Date.now()
+  save()
+  await flushed()
 }
 
 export function touch(tabId: number) {
@@ -145,15 +162,15 @@ export async function idleMinutes() {
 
 /** Agent tabs close one at a time: two closes must not each see the other's tab and leave their window empty. */
 const closeSerially = serialQueue()
-/** Whether this is macOS, where closing the last window doesn't quit the browser. Cached for this browser session. */
-let platform: Promise<boolean> | undefined
 
 /**
  * Closes an agent's tab. The last tab of the last window leaves a plain tab (or a normal window, when its own is a
- * popup) behind first: closing it would close the window, and with it the browser on Windows and Linux. It does that
- * before ungrouping, so a failed replacement leaves the tab and its group alone. A tab in an agent group is ungrouped
- * before closing: Chrome keeps a saved group when its last tab is the window's last tab (closing the window keeps its
- * groups saved), while emptying a group by ungrouping always deletes it.
+ * popup) behind first, on every platform: closing it would close the window, and with it the browser on Windows and
+ * Linux, while on macOS the browser stays running with no window and the extension loses its link to the relay, which
+ * it doesn't get back by itself. It does that before ungrouping, so a failed replacement leaves the tab and its group
+ * alone. A tab in an agent group is ungrouped before closing: Chrome keeps a saved group when its last tab is the
+ * window's last tab (closing the window keeps its groups saved), while emptying a group by ungrouping always deletes
+ * it.
  */
 export function closeAgentTab(tabId: number): Promise<void> {
   return closeSerially(async () => {
@@ -193,12 +210,13 @@ async function closeAgentTabNow(tabId: number): Promise<void> {
 type LastTab = "none" | "tab" | "window"
 
 /**
- * Leaves the browser something open if closing `tab` would quit it: a plain tab in its own normal window, or a new
- * normal window when its own is a popup, where Chrome doesn't reliably open a tab.
+ * Leaves the browser something open if closing `tab` would empty the last window: a plain tab in that window, or a
+ * new normal window when its own is a popup, where Chrome doesn't reliably open a tab. Every platform needs it: macOS
+ * keeps running without a window, but the extension then loses its link to the relay.
  */
 async function leaveLastWindowOpen(tab: chrome.tabs.Tab): Promise<void> {
   const replacement = await lastTabReplacement(tab)
-  if (replacement === "none" || (await macos())) return
+  if (replacement === "none") return
   if (replacement === "tab") await chrome.tabs.create({ windowId: tab.windowId })
   else await chrome.windows.create({ focused: false, type: "normal" })
 }
@@ -224,33 +242,20 @@ async function lastTabReplacement(tab: chrome.tabs.Tab): Promise<LastTab> {
   return own === TIMED_OUT || own.type === "normal" ? "tab" : "window"
 }
 
-function macos(): Promise<boolean> {
-  platform ??= chrome.runtime.getPlatformInfo().then((info) => info.os === "mac", () => false)
-  return platform
-}
-
 /**
- * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an agent's
+ * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an explicit
  * cleanup without a time still closes only tabs idle for the default 10 minutes). Skips a tab that is the active tab
  * of the focused window, is playing audio, or is guarded. `minutes: 0` closes every unguarded tracked tab.
- * `own` is one agent's cleanup: its minutes apply to its own tabs, and every other tab also waits for the setting.
  */
-export async function cleanup(options: { minutes?: number; own?: { tabIds: readonly number[]; minutes?: number } } = {}) {
+export async function cleanup(options: { minutes?: number } = {}) {
   await restore()
-  const setting = (await idleMinutes()) || DEFAULT_IDLE_MINUTES
-  const minutes = options.minutes ?? setting
-  const own = options.own
-  const threshold = (tabId: number) => {
-    if (!own) return minutes
-    const asked = own.minutes ?? setting
-    return own.tabIds.includes(tabId) ? asked : Math.max(asked, setting)
-  }
+  const minutes = options.minutes ?? ((await idleMinutes()) || DEFAULT_IDLE_MINUTES)
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
   const closed: Closed[] = []
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
-    if (idle < threshold(tabId) * 60_000) continue
+    if (idle < minutes * 60_000) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) {
       tracked.delete(tabId)
@@ -444,18 +449,28 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
 export async function closeUnattached(attached: (tabId: number) => boolean): Promise<Closed[]> {
   await restore()
   const closed: Closed[] = []
-  for (const tabId of Array.from(tracked.keys())) {
+  for (const [tabId, entry] of Array.from(tracked)) {
     if (attached(tabId)) continue
-    // A keepOpen tab is kept whatever happened to the worker that opened it.
-    if (tracked.get(tabId)?.keepOpen) continue
+    // A keepOpen tab, or one intentionally detached to idle cleanup (released / canceled_by_user), stays open.
+    if (entry.keepOpen || entry.released) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
-    tracked.delete(tabId)
-    if (tab && !tab.pinned && (await closeAgentTab(tabId).then(() => true, () => false))) {
-      closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
+    if (!tab) {
+      tracked.delete(tabId)
       continue
     }
-    // A tab that stays open (pinned, or its close failed) comes back with its sound.
-    if (tab) void unmuteIfOurs(tabId)
+    if (tab.pinned) {
+      tracked.delete(tabId)
+      void unmuteIfOurs(tabId)
+      continue
+    }
+    const removed = await closeAgentTab(tabId).then(
+      () => true,
+      () => false,
+    )
+    // Keep a tab that failed to close, so a later cleanup retries it.
+    if (!removed) continue
+    tracked.delete(tabId)
+    closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }
   save()
   return closed
@@ -478,7 +493,6 @@ chrome.runtime.onStartup.addListener(() => {
   tracked.clear()
   closing.clear()
   relayUngrouping.clear()
-  platform = undefined
   void chrome.storage.local.remove([STORAGE_KEY, CREATING_KEY])
 })
 chrome.tabs.onActivated.addListener(({ tabId }) => touch(tabId))

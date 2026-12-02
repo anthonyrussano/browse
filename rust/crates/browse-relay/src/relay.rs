@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use browse_core::{CdpEvent, TabOptions, TabState, Tool};
+use browse_cdp::CdpEvent;
+use browse_core::{HandoffInfo, TabOptions, TabState, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, oneshot};
@@ -35,6 +36,119 @@ impl Owner {
         match self {
             Owner::Relay => "relay",
             Owner::User => "user",
+        }
+    }
+}
+
+/// Collision-remapped relay tab ids start here, above Chrome's `i32` tab ids and below `DIRECT_TAB_BASE`.
+pub const SYNTHETIC_TAB_BASE: i64 = 1_000_000_000;
+/// Tab ids of direct-driver tabs start here, above Chrome's `i32` tab ids and the relay's own collision range.
+pub const DIRECT_TAB_BASE: i64 = 3_000_000_000;
+
+/// Extension-specific debugger/CDP state for a tab driven through the Chrome extension.
+pub struct ExtensionTab {
+    pub events: broadcast::Sender<CdpEvent>,
+    pub children: HashMap<String, Child>,
+    pub suppressed: HashSet<String>,
+    pub focused: bool,
+    /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
+    /// it (cli/src/cdp/protected-frames.ts).
+    pub protected_ui: bool,
+    /// Child frames showing another extension's document; their events are hidden from tools.
+    pub protected_frames: HashSet<String>,
+    /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
+    pub unattachable: bool,
+    /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
+    pub child_frames: HashSet<String>,
+    /// The one CDP handle tools get for this attachment.
+    pub cdp: Option<Arc<crate::cdp::TabCdp>>,
+    /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
+    pub idle_epoch: u64,
+}
+
+impl ExtensionTab {
+    pub fn new(events: broadcast::Sender<CdpEvent>, cdp: Option<Arc<crate::cdp::TabCdp>>) -> Self {
+        Self {
+            events,
+            children: HashMap::new(),
+            suppressed: HashSet::new(),
+            focused: false,
+            protected_ui: false,
+            protected_frames: HashSet::new(),
+            unattachable: false,
+            child_frames: HashSet::new(),
+            cdp,
+            idle_epoch: 0,
+        }
+    }
+
+    pub fn cdp(&mut self, relay: &Arc<Relay>, tab: i64) -> Arc<crate::cdp::TabCdp> {
+        self.cdp
+            .get_or_insert_with(|| Arc::new(crate::cdp::TabCdp { relay: relay.clone(), tab, events: self.events.downgrade() }))
+            .clone()
+    }
+}
+
+/// Direct-driver state for a tab driven without the extension (WebDriver BiDi / Firefox).
+pub struct DirectTab {
+    pub entry: Arc<DriverEntry>,
+    /// Unguarded driver: the relay's own enforcement (blanking an off-list page, even in a read-only tab) goes through it.
+    pub raw_driver: Arc<dyn browse_core::TabDriver>,
+    /// Page-event observer task for this tab.
+    pub observer: Option<tokio::task::AbortHandle>,
+}
+
+/// How browse reaches a tab: through the Chrome extension's link, or a direct protocol driver (WebDriver BiDi).
+pub enum TabTransport {
+    Extension(Box<ExtensionTab>),
+    Direct(DirectTab),
+}
+
+/// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
+pub struct DriverEntry {
+    /// Stable key (`driver:bidi:127.0.0.1:<port>`, or the caller's), which browsers.json and tabs' `link_key` use.
+    pub key: String,
+    /// The browser's id agents pass as `browser` (a slug of its base name, so an update doesn't rename it).
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub protocol: String,
+    pub transport: String,
+    pub endpoint: Option<String>,
+    pub local: bool,
+    pub driver: Arc<dyn browse_core::BrowserDriver>,
+    pub(crate) connected: AtomicBool,
+    pub(crate) pump: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl DriverEntry {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(key: String, id: String, name: String, version: Option<String>, endpoint: Option<String>, local: bool, driver: Arc<dyn browse_core::BrowserDriver>) -> Self {
+        let info = driver.info();
+        Self {
+            key,
+            id,
+            name,
+            version,
+            protocol: info.protocol.clone(),
+            transport: info.transport.clone(),
+            endpoint,
+            local,
+            connected: AtomicBool::new(true),
+            pump: Mutex::new(None),
+            driver,
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Marks the driver gone and stops its event pump.
+    pub(crate) fn disconnect(&self) {
+        self.connected.store(false, Ordering::SeqCst);
+        if let Some(pump) = self.pump.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            pump.abort();
         }
     }
 }
@@ -66,36 +180,57 @@ pub struct Tab {
     pub busy_keys: HashSet<String>,
     /// News for the next call that uses the tab (an allowlist stop, a replaced tab), shown as warnings.
     pub warnings: Vec<String>,
-    /// Bumped when the tab's last call ends, so a later call cancels the pending "idle" presentation.
-    pub idle_epoch: u64,
     pub created_at: String,
-    pub events: broadcast::Sender<CdpEvent>,
-    pub children: HashMap<String, Child>,
-    pub suppressed: HashSet<String>,
     pub crashed: bool,
     pub main_frame: Option<String>,
     pub last_used: Instant,
     /// `last_used` as ISO 8601, for the `tabs` list.
     pub last_used_at: String,
-    pub focused: bool,
     pub fresh_popup: bool,
-    pub blanking: u32,
-    /// Chrome refuses every command for the tab while another extension's frame (a password manager's popup) is in
-    /// it (cli/src/cdp/protected-frames.ts).
-    pub protected_ui: bool,
-    /// Child frames showing another extension's document; their events are hidden from tools.
-    pub protected_frames: HashSet<String>,
-    /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
-    pub unattachable: bool,
     /// browse is closing it (an agent asked): its going away is no news to the agent.
     pub closing: bool,
-    /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
-    pub child_frames: HashSet<String>,
-    /// The one CDP handle tools get for this attachment.
-    pub cdp: Option<Arc<crate::cdp::TabCdp>>,
+    /// The one protocol-agnostic TabDriver tools get for this attachment.
+    pub driver: Option<Arc<dyn browse_core::TabDriver>>,
+    /// Backend-specific transport state (Chrome extension debugger vs. direct driver).
+    pub transport: TabTransport,
 }
 
 impl Tab {
+    pub fn is_direct(&self) -> bool {
+        matches!(self.transport, TabTransport::Direct(_))
+    }
+
+    pub fn extension(&self) -> Option<&ExtensionTab> {
+        match &self.transport {
+            TabTransport::Extension(ext) => Some(ext),
+            TabTransport::Direct(_) => None,
+        }
+    }
+
+    pub fn extension_mut(&mut self) -> Option<&mut ExtensionTab> {
+        match &mut self.transport {
+            TabTransport::Extension(ext) => Some(ext),
+            TabTransport::Direct(_) => None,
+        }
+    }
+
+    pub fn direct(&self) -> Option<&DirectTab> {
+        match &self.transport {
+            TabTransport::Direct(direct) => Some(direct),
+            TabTransport::Extension(_) => None,
+        }
+    }
+
+    pub fn direct_mut(&mut self) -> Option<&mut DirectTab> {
+        match &mut self.transport {
+            TabTransport::Direct(direct) => Some(direct),
+            TabTransport::Extension(_) => None,
+        }
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.extension().is_some_and(|ext| ext.focused)
+    }
     pub fn add_warning(&mut self, warning: String) {
         if !self.warnings.contains(&warning) && self.warnings.len() < 10 {
             self.warnings.push(warning);
@@ -105,7 +240,7 @@ impl Tab {
     /// An agent command used the tab: idle cleanup and the `tabs` list both read this.
     pub fn touch(&mut self) {
         self.last_used = Instant::now();
-        self.last_used_at = crate::util::now_iso();
+        self.last_used_at = browse_core::time::now_iso();
     }
 }
 
@@ -128,6 +263,7 @@ pub struct KnownOwner {
 /// be collected from its state.
 pub struct GoneTab {
     pub tab: i64,
+    pub chosen: Option<String>,
     pub why: String,
     pub state: Arc<TabState>,
 }
@@ -146,10 +282,19 @@ pub struct Handoff {
     pub done: Option<oneshot::Sender<&'static str>>,
 }
 
+impl Handoff {
+    /// How a tab's info shows it: what the user is asked to do, and since when.
+    pub fn info(&self) -> HandoffInfo {
+        HandoffInfo { message: self.message.clone(), started_at: self.started_at.clone() }
+    }
+}
+
 #[derive(Default)]
 pub struct Presented {
     pub dirty: bool,
     pub busy: bool,
+    pub epoch: u64,
+    pub worker: u64,
     pub status: Option<Value>,
     pub badge: Option<Value>,
     pub group: Option<Value>,
@@ -169,64 +314,44 @@ pub struct HandshakeStats {
     pub mismatch: Option<(Option<i64>, Option<String>)>,
 }
 
-pub struct State {
-    pub links: Vec<Arc<Link>>,
-    pub generation: u64,
+/// Bidirectional `(browser_key, local_tab_id) <-> relay_tab_id` registry, including startup-seeded persistence
+/// mappings and monotonically growing direct-driver tab ids.
+pub struct TabIdMap {
     to_relay: HashMap<(String, i64), i64>,
     from_relay: HashMap<i64, (String, i64)>,
+    /// Relay tab ids whose `from_relay`/`to_relay` entry was pre-seeded from `tabs.json` at startup.
+    seeded_mappings: HashSet<i64>,
     next_tab_id: i64,
-    pub known: BTreeMap<String, KnownBrowser>,
-    pub tabs: HashMap<i64, Tab>,
-    /// Tool calls running, by call id.
-    pub calls: HashMap<u64, RunningCall>,
-    /// Why running calls were stopped (the toolbar button, their client exiting), by call id.
-    pub stopped: HashMap<u64, String>,
-    /// Keys of calls cancelled before they reached the relay (POST /tools/cancel won the race), and when.
-    pub cancelled_calls: HashMap<String, std::time::Instant>,
-    /// Every client process that has called (OpenCode-Browser-Client-Pid), while it lives.
-    pub clients: HashSet<u32>,
-    /// One handoff per tab.
-    pub handoffs: HashMap<i64, Handoff>,
-    /// Tabs of a browser that disconnected, by target id, until it reconnects.
-    pub reconnect_owners: HashMap<String, KnownOwner>,
-    /// Agent tabs from the registry of the relay before this one, by target id, until their browser announces them.
-    pub restorable: HashMap<String, PersistedTab>,
-    /// Chosen ids (`work-mail`) a `tabs new` is opening right now, so two calls can't open two tabs for one id.
-    pub reserved_chosen: HashMap<String, Instant>,
-    /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
-    pub chosen_calls: HashMap<u64, i64>,
-    pub gone: VecDeque<GoneTab>,
-    pub tombstones: HashMap<String, String>,
-    pub handshake: HandshakeStats,
-    pub presented: HashMap<i64, Presented>,
-    pub last_activity: Instant,
-    pub last_connected: Option<Instant>,
-    /// A newer browse the extension's pages mention (`update.notice`): summary and command.
-    pub update_notice: Option<(String, String)>,
-    /// `install` is polling for a browser to pair; the extension's probe hears `installWaiting` until then.
-    pub install_waiting_until: Option<Instant>,
+    next_direct_id: i64,
 }
 
-impl State {
-    pub fn link(&self, key: &str) -> Option<Arc<Link>> {
-        self.links.iter().find(|l| l.key == key).cloned()
+impl TabIdMap {
+    pub fn new() -> Self {
+        Self {
+            to_relay: HashMap::new(),
+            from_relay: HashMap::new(),
+            seeded_mappings: HashSet::new(),
+            next_tab_id: SYNTHETIC_TAB_BASE,
+            next_direct_id: DIRECT_TAB_BASE + (browse_core::time::now_ms() / 1000) as i64 * 8,
+        }
     }
 
-    /// The browser agents use when they don't name one: the first that connected and is ready.
-    pub fn default_link(&self) -> Option<Arc<Link>> {
-        self.links.iter().find(|l| l.connected()).or(self.links.first()).cloned()
+    pub fn alloc_direct(&mut self, key: &str, live_tabs: &HashMap<i64, Tab>) -> i64 {
+        let mut id = self.next_direct_id.max(DIRECT_TAB_BASE);
+        while self.from_relay.contains_key(&id) || live_tabs.contains_key(&id) {
+            id += 1;
+        }
+        self.next_direct_id = id + 1;
+        self.from_relay.insert(id, (key.to_string(), id));
+        id
     }
 
-    pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
-        let wanted = wanted.trim().to_lowercase();
-        self.links.iter().find(|l| l.id == wanted).or_else(|| self.links.iter().find(|l| l.name.to_lowercase() == wanted)).cloned()
+    pub fn release_direct(&mut self, id: i64) {
+        if id >= DIRECT_TAB_BASE {
+            self.from_relay.remove(&id);
+        }
     }
 
-    pub fn connected(&self) -> bool {
-        self.links.iter().any(|l| l.connected())
-    }
-
-    /// The relay's id for a browser's tab, assigned the first time it's seen.
     pub fn relay_tab_id(&mut self, key: &str, tab: i64) -> i64 {
         if let Some(id) = self.to_relay.get(&(key.to_string(), tab)) {
             return *id;
@@ -245,6 +370,220 @@ impl State {
         self.from_relay.get(&tab).map(|(key, _)| key.as_str())
     }
 
+    pub fn local_tab_id(&self, tab: i64) -> Option<i64> {
+        self.from_relay.get(&tab).map(|(_, local)| *local)
+    }
+
+    pub fn lookup(&self, tab: i64) -> Option<(&str, i64)> {
+        self.from_relay.get(&tab).map(|(key, local)| (key.as_str(), *local))
+    }
+
+    pub fn seed(&mut self, relay_tab: i64, browser_key: &str, local: Option<i64>) {
+        if relay_tab >= self.next_tab_id && relay_tab < DIRECT_TAB_BASE {
+            self.next_tab_id = relay_tab + 1;
+        }
+        if let Some(local) = local {
+            let pair = (browser_key.to_string(), local);
+            if !self.from_relay.contains_key(&relay_tab) && !self.to_relay.contains_key(&pair) {
+                self.to_relay.insert(pair.clone(), relay_tab);
+                self.from_relay.insert(relay_tab, pair);
+                self.seeded_mappings.insert(relay_tab);
+            }
+        }
+    }
+
+    pub fn release_seeded(&mut self, tab: i64, live: bool) {
+        if self.seeded_mappings.remove(&tab)
+            && !live
+            && let Some(pair) = self.from_relay.remove(&tab)
+        {
+            self.to_relay.remove(&pair);
+        }
+    }
+
+    pub fn drop_stale_seeded(&mut self, browser_key: &str, is_retained: impl Fn(i64) -> bool) {
+        let stale: Vec<i64> = self
+            .seeded_mappings
+            .iter()
+            .copied()
+            .filter(|tab| !is_retained(*tab) && self.from_relay.get(tab).is_some_and(|(key, _)| key == browser_key))
+            .collect();
+        for tab in stale {
+            self.release_seeded(tab, false);
+        }
+    }
+}
+
+/// Active tool calls, client PIDs, pre-arrival cancellations, and chosen-id call reservations.
+#[derive(Default)]
+pub struct CallTracker {
+    /// Tool calls running, by call id.
+    pub running: HashMap<u64, RunningCall>,
+    /// Why running calls were stopped (the toolbar button, their client exiting), by call id.
+    pub stopped: HashMap<u64, String>,
+    /// Keys of calls cancelled before they reached the relay (POST /tools/cancel won the race), and when.
+    pub cancelled: HashMap<String, Instant>,
+    /// Every client process that has called (OpenCode-Browser-Client-Pid), while it lives.
+    pub clients: HashSet<u32>,
+    /// Chosen ids (`work-mail`) a `tabs new` is opening right now, so two calls can't open two tabs for one id.
+    pub reserved_chosen: HashMap<String, Instant>,
+    /// The chosen-id tabs running calls hold, by call id: a second call on one gets a busy error instead of interleaving.
+    pub chosen: HashMap<u64, i64>,
+}
+
+impl CallTracker {
+    pub fn stop_ids(&mut self, ids: &[u64], message: &str) -> usize {
+        for id in ids {
+            self.stopped.insert(*id, message.to_string());
+            self.running[id].abort.abort();
+        }
+        ids.len()
+    }
+}
+
+pub struct State {
+    pub links: Vec<Arc<Link>>,
+    /// Browsers driven directly (WebDriver BiDi), connected ones only.
+    pub drivers: Vec<Arc<DriverEntry>>,
+    /// Driver keys a `POST /drivers/connect` is connecting right now.
+    pub connecting: HashSet<String>,
+    pub generation: u64,
+    pub ids: TabIdMap,
+    next_presentation_epoch: u64,
+    pub known: BTreeMap<String, KnownBrowser>,
+    pub tabs: HashMap<i64, Tab>,
+    pub calls: CallTracker,
+    /// One handoff per tab.
+    pub handoffs: HashMap<i64, Handoff>,
+    /// Tabs of a browser that disconnected, by target id, until it reconnects.
+    pub reconnect_owners: HashMap<String, KnownOwner>,
+    /// Agent tabs from the registry of the relay before this one, by target id, until their browser announces them.
+    pub restorable: HashMap<String, PersistedTab>,
+    pub gone: VecDeque<GoneTab>,
+    pub tombstones: HashMap<String, String>,
+    pub handshake: HandshakeStats,
+    pub presented: HashMap<i64, Presented>,
+    pub last_activity: Instant,
+    pub last_connected: Option<Instant>,
+    /// A newer browse the extension's pages mention (`update.notice`): summary and command.
+    pub update_notice: Option<(String, String)>,
+    /// `install` is polling for a browser to pair; the extension's probe hears `installWaiting` until then.
+    pub install_waiting_until: Option<Instant>,
+}
+
+impl State {
+    /// Ends the running calls among `ids` that work in `tab`, with `message` as their error; returns how many.
+    pub fn stop_calls_with_ids(&mut self, ids: &[u64], tab: i64, message: &str) -> usize {
+        let picked: Vec<u64> = ids.iter().copied().filter(|id| self.calls.running.get(id).is_some_and(|call| call.tabs.contains(&tab))).collect();
+        self.calls.stop_ids(&picked, message)
+    }
+
+    pub fn link(&self, key: &str) -> Option<Arc<Link>> {
+        self.links.iter().find(|l| l.key == key).cloned()
+    }
+
+    /// The browser agents use when they don't name one: the first that connected and is ready.
+    pub fn default_link(&self) -> Option<Arc<Link>> {
+        self.links.iter().find(|l| l.connected()).or(self.links.first()).cloned()
+    }
+
+    pub fn link_by_name(&self, wanted: &str) -> Option<Arc<Link>> {
+        let wanted = wanted.trim().to_lowercase();
+        self.links.iter().find(|l| l.id == wanted).or_else(|| self.links.iter().find(|l| l.name.to_lowercase() == wanted)).cloned()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.links.iter().any(|l| l.connected())
+    }
+
+    /// A connected browser driven directly, by id, name, endpoint or key.
+    pub fn driver_by_name(&self, wanted: &str) -> Option<Arc<DriverEntry>> {
+        let wanted = wanted.trim();
+        let lower = wanted.to_lowercase();
+        self.drivers
+            .iter()
+            .find(|d| d.id == lower)
+            .or_else(|| self.drivers.iter().find(|d| d.name.to_lowercase() == lower))
+            .or_else(|| self.drivers.iter().find(|d| d.endpoint.as_deref() == Some(wanted) || d.key == wanted))
+            .cloned()
+    }
+
+    /// Any browser is connected: an extension link or a direct driver. (`connected` is the extension's alone.)
+    pub fn any_connected(&self) -> bool {
+        self.connected() || self.drivers.iter().any(|d| d.connected())
+    }
+
+    /// A new id for a direct tab, never one a Chrome tab has or will be given, nor one an earlier relay handed out.
+    pub fn alloc_direct_tab_id(&mut self, key: &str) -> i64 {
+        self.ids.alloc_direct(key, &self.tabs)
+    }
+
+    /// Lets a direct tab's id go once the tab is gone (ids only grow, so it isn't handed out again).
+    pub fn release_direct_tab_id(&mut self, id: i64) {
+        self.ids.release_direct(id);
+    }
+
+    /// The id agents see for the browser a tab is in.
+    pub fn browser_id_of(&self, tab: &Tab) -> Option<String> {
+        match &tab.transport {
+            TabTransport::Direct(direct) => Some(direct.entry.id.clone()),
+            TabTransport::Extension(_) => self.link(&tab.link_key).map(|l| l.id.clone()),
+        }
+    }
+
+    /// The relay's id for a browser's tab, assigned the first time it's seen.
+    pub fn relay_tab_id(&mut self, key: &str, tab: i64) -> i64 {
+        self.ids.relay_tab_id(key, tab)
+    }
+
+    pub fn owner_key(&self, tab: i64) -> Option<&str> {
+        self.ids.owner_key(tab)
+    }
+
+    pub fn local_tab_id(&self, tab: i64) -> Option<i64> {
+        self.ids.local_tab_id(tab)
+    }
+
+    /// Allocates a strictly fresh non-zero epoch for tab presentation writes and workers.
+    pub fn next_epoch(&mut self) -> u64 {
+        let epoch = self.next_presentation_epoch;
+        self.next_presentation_epoch = self.next_presentation_epoch.wrapping_add(1).max(1);
+        epoch
+    }
+
+    /// The Chrome-local tab id for a persisted tab: explicit `local_tab` when remapped, else `tab` itself when unremapped.
+    fn persisted_local_tab(entry: &PersistedTab) -> Option<i64> {
+        entry.local_tab.or_else(|| (entry.tab < SYNTHETIC_TAB_BASE).then_some(entry.tab))
+    }
+
+    /// Loads tabs saved by a previous relay, pre-seeding `(browser_key, local_tab) <-> relay_tab` mappings so
+    /// multiple browsers with colliding Chrome tab ids keep their original relay ids regardless of reconnect order.
+    pub fn load_restorable(&mut self, entries: Vec<PersistedTab>) {
+        for entry in entries {
+            let local = Self::persisted_local_tab(&entry);
+            self.ids.seed(entry.tab, &entry.browser_key, local);
+            self.restorable.insert(entry.target_id.clone(), entry);
+        }
+    }
+
+    /// Drops `restorable` entries for `browser_key` (except `keep_tabs`) and releases any pre-seeded id mappings for
+    /// `browser_key` that are not backed by a live tab, reconnect record, or `keep_tabs`.
+    pub fn drop_unrestored(&mut self, browser_key: &str, keep_tabs: &HashSet<i64>) {
+        self.restorable.retain(|_, held| held.browser_key != browser_key || keep_tabs.contains(&held.tab));
+        let tabs = &self.tabs;
+        let reconnect_owners = &self.reconnect_owners;
+        self.ids.drop_stale_seeded(browser_key, |tab| {
+            tabs.contains_key(&tab) || keep_tabs.contains(&tab) || reconnect_owners.values().any(|k| k.tab == tab)
+        });
+    }
+
+    /// Releases a single pre-seeded id mapping (and any `restorable` entry) for a tab that failed inventory setup.
+    pub fn release_seeded_tab(&mut self, tab: i64) {
+        self.restorable.retain(|_, held| held.tab != tab);
+        let live = self.tabs.contains_key(&tab);
+        self.ids.release_seeded(tab, live);
+    }
+
     /// The attached tab with this caller-chosen id.
     pub fn tab_by_chosen(&self, chosen: &str) -> Option<i64> {
         self.tabs.values().find(|t| !t.closing && t.chosen.as_deref() == Some(chosen)).map(|t| t.id)
@@ -261,26 +600,26 @@ impl State {
 
     /// Marks a chosen id as being opened, unless another call is doing that (or it is attached already).
     pub fn reserve_chosen(&mut self, chosen: &str) -> bool {
-        self.reserved_chosen.retain(|_, at| at.elapsed() < Duration::from_secs(120));
+        self.calls.reserved_chosen.retain(|_, at| at.elapsed() < Duration::from_secs(120));
         if self.tab_by_chosen(chosen).is_some() {
             return false;
         }
-        self.reserved_chosen.insert(chosen.to_string(), Instant::now()).is_none()
+        self.calls.reserved_chosen.insert(chosen.to_string(), Instant::now()).is_none()
     }
 
     pub fn release_chosen(&mut self, chosen: &str) {
-        self.reserved_chosen.remove(chosen);
+        self.calls.reserved_chosen.remove(chosen);
     }
 
     /// A chosen id is opening (a `tabs new` is between its check and its tab being attached).
     pub fn chosen_reserved(&self, chosen: &str) -> bool {
-        self.reserved_chosen.get(chosen).is_some_and(|at| at.elapsed() < Duration::from_secs(120))
+        self.calls.reserved_chosen.get(chosen).is_some_and(|at| at.elapsed() < Duration::from_secs(120))
     }
 
     /// The connected browser a relay tab id belongs to, and the tab's id there.
     pub fn browser_tab(&self, tab: i64) -> Option<(Arc<Link>, i64)> {
-        let (key, local) = self.from_relay.get(&tab)?;
-        Some((self.link(key)?, *local))
+        let (key, local) = self.ids.lookup(tab)?;
+        Some((self.link(key)?, local))
     }
 
     /// The browser's id and name for a profile: the id it had, else a new slug of its name unique among known
@@ -309,7 +648,7 @@ impl State {
 
     /// A call is running in the tab.
     pub fn tab_call_busy(&self, tab: i64) -> bool {
-        self.calls.values().any(|c| c.tabs.contains(&tab)) || self.chosen_calls.values().any(|held| *held == tab)
+        self.calls.running.values().any(|c| c.tabs.contains(&tab)) || self.calls.chosen.values().any(|held| *held == tab)
     }
 
     /// A call is running in the tab, or a capture or recording.
@@ -320,17 +659,17 @@ impl State {
     /// Background work or another call is using the tab. The chosen-id hold a running call takes on its own tab is
     /// not counted, so a tool can still decide whether that tab is idle.
     pub fn tab_work_busy(&self, tab: i64) -> bool {
-        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.values().any(|call| call.tabs.contains(&tab))
+        self.tabs.get(&tab).is_some_and(|t| !t.busy_keys.is_empty()) || self.calls.running.values().any(|call| call.tabs.contains(&tab))
     }
 
     pub fn busy(&self) -> bool {
-        !self.calls.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
+        !self.calls.running.is_empty() || self.tabs.values().any(|t| !t.busy_keys.is_empty())
     }
 
     /// Remembers a tab that went away, and why.
-    pub fn remember_gone(&mut self, tab: i64, why: String, state: Arc<TabState>) {
+    pub fn remember_gone(&mut self, tab: i64, chosen: Option<String>, why: String, state: Arc<TabState>) {
         self.gone.retain(|g| g.tab != tab);
-        self.gone.push_back(GoneTab { tab, why, state });
+        self.gone.push_back(GoneTab { tab, chosen, why, state });
         while self.gone.len() > GONE_KEPT {
             self.gone.pop_front();
         }
@@ -338,6 +677,11 @@ impl State {
 
     pub fn gone_tab(&self, tab: i64) -> Option<&GoneTab> {
         self.gone.iter().rev().find(|g| g.tab == tab)
+    }
+
+    /// The newest gone tab that had this caller-chosen id.
+    pub fn gone_tab_by_chosen(&self, chosen: &str) -> Option<&GoneTab> {
+        self.gone.iter().rev().find(|g| g.chosen.as_deref() == Some(chosen))
     }
 }
 
@@ -423,6 +767,10 @@ pub struct Relay {
     pub origins: HashSet<String>,
     pub file_roots: Vec<PathBuf>,
     pub auto_update: Option<AutoUpdateStatus>,
+    /// Idle cleanup for directly driven tabs, or a lent tab on an extension too old to report its setting
+    /// (OPENCODE_BROWSER_IDLE_TAB_TTL_MS, the idle close setting's 10 minute default when unset; None: never).
+    /// Lent extension tabs follow their browser's idleMinutes setting (`serve::reap_idle`); agent-opened extension
+    /// tabs are closed by the extension's own `TabCleanup` alarm.
     pub idle_tab_ttl: Option<Duration>,
     pub(crate) handoffs_disabled: bool,
     pub state: Mutex<State>,
@@ -443,6 +791,14 @@ pub struct Relay {
     pub heartbeat: AtomicU64,
     /// The relay's tasks ended (it closed, or its runtime is gone): the watchdog stops watching.
     pub finished: AtomicBool,
+    /// Where to look for Firefox-family apps for `nextStep`; None looks nowhere (tests).
+    pub firefox: Option<crate::firefox::Discovery>,
+    /// The Chrome-family browsers here with browse enabled, to name a browser that only says it is Chrome.
+    pub installed: Option<InstalledBrowsers>,
+    /// When the relay last tried to attach the recorded Firefox profiles.
+    pub(crate) auto_attached: Mutex<Option<Instant>>,
+    /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
+    pub(crate) firefox_busy: Mutex<Vec<String>>,
 }
 
 pub struct RelayConfig {
@@ -454,7 +810,19 @@ pub struct RelayConfig {
     pub build_id: String,
     pub auto_update: Option<AutoUpdateStatus>,
     pub handoffs_disabled: bool,
+    /// Where to look for Firefox-family apps (`crate::firefox::Discovery::system()`); None looks nowhere.
+    pub firefox: Option<crate::firefox::Discovery>,
+    /// The Chrome-family browsers here with browse enabled; None looks nowhere.
+    pub installed: Option<InstalledBrowsers>,
 }
+
+/// Names of the Chrome-family browsers on this computer with a profile that has browse enabled ("Google Chrome",
+/// "Helium"), from the `browse` binary's browser list.
+pub type InstalledBrowsers = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// The idle close setting's 10 minute default (src/shared/protocol.ts DEFAULT_IDLE_MINUTES): the idle time for tabs
+/// no browser setting covers.
+const DEFAULT_IDLE_TTL_MS: u64 = 10 * 60_000;
 
 fn env_ms(variable: &str, fallback: u64) -> Option<Duration> {
     let value = std::env::var(variable).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(fallback);
@@ -473,8 +841,8 @@ impl Relay {
             configured_port: config.configured_port,
             port: config.port,
             host: config.host,
-            instance_id: crate::util::random_hex(16),
-            started_at: crate::util::now_iso(),
+            instance_id: browse_core::rand::random_hex(16),
+            started_at: browse_core::time::now_iso(),
             started: Instant::now(),
             #[cfg(test)]
             started_ago: AtomicU64::new(0),
@@ -486,24 +854,20 @@ impl Relay {
             file_roots,
             auto_update: config.auto_update,
             handoffs_disabled: config.handoffs_disabled,
-            idle_tab_ttl: env_ms("OPENCODE_BROWSER_IDLE_TAB_TTL_MS", 15 * 60_000),
+            idle_tab_ttl: env_ms("OPENCODE_BROWSER_IDLE_TAB_TTL_MS", DEFAULT_IDLE_TTL_MS),
             state: Mutex::new(State {
                 links: Vec::new(),
+                drivers: Vec::new(),
+                connecting: HashSet::new(),
                 generation: 0,
-                to_relay: HashMap::new(),
-                from_relay: HashMap::new(),
-                next_tab_id: 1_000_000_000,
+                ids: TabIdMap::new(),
+                next_presentation_epoch: 1,
                 known,
                 tabs: HashMap::new(),
-                calls: HashMap::new(),
-                stopped: HashMap::new(),
-                cancelled_calls: HashMap::new(),
-                clients: HashSet::new(),
+                calls: CallTracker::default(),
                 handoffs: HashMap::new(),
                 reconnect_owners: HashMap::new(),
                 restorable: HashMap::new(),
-                reserved_chosen: HashMap::new(),
-                chosen_calls: HashMap::new(),
                 gone: VecDeque::new(),
                 tombstones: HashMap::new(),
                 handshake: HandshakeStats::default(),
@@ -525,6 +889,10 @@ impl Relay {
             inflight: Mutex::new(HashMap::new()),
             heartbeat: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            firefox: config.firefox,
+            installed: config.installed,
+            auto_attached: Mutex::new(None),
+            firefox_busy: Mutex::new(Vec::new()),
         }))
     }
 
@@ -566,6 +934,10 @@ impl Relay {
 
     /// Sends a command for a relay tab to the browser that owns it, translating the tab id both ways.
     pub async fn ext_tab(&self, tab: i64, method: &str, mut params: Value) -> Result<Value, RpcError> {
+        // A direct tab has no extension to show or group it: those calls do nothing.
+        if self.is_direct_tab(tab) {
+            return Ok(Value::Null);
+        }
         let Some((link, local)) = self.st().browser_tab(tab) else { return Err(RpcError::NotConnected(NOT_CONNECTED.into())) };
         params["tabId"] = local.into();
         let result = self.ext_link_raw(&link, method, params, None).await;
@@ -574,6 +946,11 @@ impl Relay {
                 self.me().forget_missing_tab(tab, method);
             }
         result
+    }
+
+    /// The tab is driven directly (it may be gone already: ids in the direct range are never extension tabs).
+    pub fn is_direct_tab(&self, tab: i64) -> bool {
+        tab >= DIRECT_TAB_BASE || self.st().tabs.get(&tab).is_some_and(Tab::is_direct)
     }
 
     pub async fn ext_link(&self, link: &Arc<Link>, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -597,6 +974,9 @@ impl Relay {
 
     /// A CDP command for a tab (or one of its child sessions) through chrome.debugger.
     pub async fn debugger(&self, tab: i64, session: Option<&str>, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+        if self.is_direct_tab(tab) {
+            return Err(RpcError::Remote(format!("Tab {tab} is not a CDP extension tab")));
+        }
         let Some((link, local)) = self.st().browser_tab(tab) else { return Err(RpcError::NotConnected(NOT_CONNECTED.into())) };
         let mut wire = json!({ "tabId": local, "method": method, "params": if params.is_null() { json!({}) } else { params } });
         if let Some(session) = session {
@@ -611,32 +991,48 @@ impl Relay {
         };
         match &result {
             Err(RpcError::Remote(message)) if missing_tab(message) => self.me().forget_missing_tab(tab, method),
-            Err(RpcError::Remote(message))
-                if protected_ui_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)) =>
-            {
-                if let Some(entry) = self.st().tabs.get_mut(&tab)
-                    && !std::mem::replace(&mut entry.protected_ui, true) {
-                        crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
+            Err(RpcError::Remote(message)) if message.starts_with(NAVIGATE_DETACHED) => {
+                let url = message[NAVIGATE_DETACHED.len()..].to_string();
+                if !url.is_empty()
+                    && let Some(entry) = self.st().tabs.get_mut(&tab) {
+                        entry.url = url.clone();
                     }
-                return Err(RpcError::Remote(protected_ui_message(tab)));
+                return Err(RpcError::Remote(navigate_detached_message(&url)));
             }
-            Err(RpcError::Remote(message)) if unattachable_error(message) || (message.contains("not attached") && self.st().tabs.get(&tab).is_some_and(|t| t.unattachable)) => {
+            Err(RpcError::Remote(message))
+                if protected_ui_error(message)
+                    || (message.contains("not attached") && self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.protected_ui)) =>
+            {
+                if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut)
+                    && !std::mem::replace(&mut ext.protected_ui, true)
+                {
+                    crate::rlog!("tab.protected_ui", tabId = tab, blocked = true, method = method);
+                }
+                return Err(RpcError::ProtectedUi(protected_ui_message(tab)));
+            }
+            Err(RpcError::Remote(message))
+                if unattachable_error(message)
+                    || (message.contains("not attached") && self.st().tabs.get(&tab).and_then(Tab::extension).is_some_and(|e| e.unattachable)) =>
+            {
                 let url = {
                     let mut st = self.st();
                     let Some(entry) = st.tabs.get_mut(&tab) else { return result };
-                    if !std::mem::replace(&mut entry.unattachable, true) {
-                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::util::short_url(&entry.url));
+                    let url = entry.url.clone();
+                    if let Some(ext) = entry.extension_mut()
+                        && !std::mem::replace(&mut ext.unattachable, true)
+                    {
+                        crate::rlog!("tab.unattachable", tabId = tab, method = method, url = crate::protocol::short_url(&url));
                     }
-                    entry.url.clone()
+                    url
                 };
-                return Err(RpcError::Remote(unattachable_message(tab, &url)));
+                return Err(RpcError::Unattachable(unattachable_message(tab, &url)));
             }
             Ok(_) if session.is_none() => {
-                if let Some(entry) = self.st().tabs.get_mut(&tab) {
-                    if std::mem::replace(&mut entry.protected_ui, false) {
+                if let Some(ext) = self.st().tabs.get_mut(&tab).and_then(Tab::extension_mut) {
+                    if std::mem::replace(&mut ext.protected_ui, false) {
                         crate::rlog!("tab.protected_ui", tabId = tab, blocked = false);
                     }
-                    entry.unattachable = false;
+                    ext.unattachable = false;
                 }
             }
             _ => {}
@@ -699,9 +1095,11 @@ impl Relay {
             let mut entries: Vec<PersistedTab> = st
                 .tabs
                 .values()
-                .filter(|t| !t.closing)
+                // A direct tab's context id doesn't outlive its session, so a later relay can't give it back.
+                .filter(|t| !t.closing && !t.is_direct())
                 .map(|t| PersistedTab {
                     tab: t.id,
+                    local_tab: st.local_tab_id(t.id).filter(|&local| local != t.id || t.id >= SYNTHETIC_TAB_BASE),
                     target_id: t.target_id.clone(),
                     browser_key: t.link_key.clone(),
                     opener: t.opener,
@@ -713,6 +1111,7 @@ impl Relay {
                 .collect();
             entries.extend(st.reconnect_owners.iter().map(|(target, k)| PersistedTab {
                 tab: k.tab,
+                local_tab: st.local_tab_id(k.tab).filter(|&local| local != k.tab || k.tab >= SYNTHETIC_TAB_BASE),
                 target_id: target.clone(),
                 browser_key: k.browser.clone(),
                 opener: k.opener,
@@ -758,9 +1157,20 @@ pub fn unattachable_error(message: &str) -> bool {
 }
 
 pub fn unattachable_message(tab: i64, url: &str) -> String {
-    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::util::short_url(url)) };
+    let page = if url.is_empty() { String::new() } else { format!(" ({})", crate::protocol::short_url(url)) };
     format!(
         "Tab {tab} is stuck on a Chrome error page{page}: its last load failed (blocked by the browser or another extension), and Chrome doesn't let browse into that page. Close it with the tabs tool and open another with navigate (without tab). A tab the user lent has to be navigated by the user."
+    )
+}
+
+/// The extension's answer when Chrome dropped the debugger mid Page.navigate but the tab is still there, followed by the
+/// tab's url (NAVIGATE_DETACHED in the extension's wire.ts).
+pub const NAVIGATE_DETACHED: &str = "Navigation detached the debugger; the tab is at ";
+
+pub fn navigate_detached_message(url: &str) -> String {
+    let page = if url.is_empty() { String::new() } else { format!(", leaving it at {}", crate::protocol::short_url(url)) };
+    format!(
+        "Chrome detached browse from the tab while it navigated{page}: another extension or Chrome itself probably blocked the page (an extension's block page or a Chrome error page). Try another URL, or ask the user what blocks this one."
     )
 }
 

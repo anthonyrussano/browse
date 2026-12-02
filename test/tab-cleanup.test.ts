@@ -81,23 +81,6 @@ describe("idle tab cleanup", () => {
     expect(open(fresh)).toBe(true)
   })
 
-  test("one agent's cleanup at 0 closes its own tabs; other agents' tabs still wait for the setting", async () => {
-    const mine = await agentTab(1)
-    const theirs = await agentTab(1)
-    const theirsStale = await agentTab(11)
-    const closed = await TabCleanup.cleanup({ own: { tabIds: [mine], minutes: 0 } })
-    expect(closed.map((tab) => tab.tabId).toSorted()).toEqual([mine, theirsStale].toSorted())
-    expect(open(theirs)).toBe(true)
-  })
-
-  test("one agent's cleanup longer than the setting waits that long for every tab", async () => {
-    const mine = await agentTab(15)
-    const theirs = await agentTab(15)
-    const closed = await TabCleanup.cleanup({ own: { tabIds: [mine], minutes: 30 } })
-    expect(closed).toEqual([])
-    expect(open(mine) && open(theirs)).toBe(true)
-  })
-
   test("a guarded tab (running, waiting or recording) stays open past the time", async () => {
     await stub.chrome.storage.local.set({ tabCleanupIdleMinutes: 10 })
     const busy = await agentTab(60)
@@ -147,12 +130,6 @@ describe("closing a tab in an agent group", () => {
 })
 
 describe("closing the last tab of the last window", () => {
-  /** A browser start reads the platform again, so tests can switch between macOS and the rest. */
-  function usePlatform(os: string) {
-    stub.chrome.runtime.getPlatformInfo = async () => ({ os, arch: "x64", nacl_arch: "x64" })
-    ;(stub.chrome.runtime as unknown as { onStartup: StubEvent }).onStartup.emit()
-  }
-
   /** `count` agent tabs left as their window's only tabs. */
   async function onlyTabsInWindow(count: number, windowId = window) {
     const tabIds: number[] = []
@@ -167,7 +144,6 @@ describe("closing the last tab of the last window", () => {
   }
 
   test("opens a plain new tab in the window before closing it", async () => {
-    usePlatform("linux")
     const [tabId] = await onlyTabsInWindow(1)
     const created: Array<{ windowId?: number; url?: string }> = []
     const order: string[] = []
@@ -198,7 +174,6 @@ describe("closing the last tab of the last window", () => {
   })
 
   test("with another normal window open, closes it without a new tab", async () => {
-    usePlatform("linux")
     const [tabId] = await onlyTabsInWindow(1)
     await stub.chrome.windows.create({ url: "https://other.example/", focused: true })
     const created: Array<{ windowId?: number; url?: string }> = []
@@ -218,7 +193,6 @@ describe("closing the last tab of the last window", () => {
   })
 
   test("two closes at once leave one plain new tab", async () => {
-    usePlatform("linux")
     const [first, second] = await onlyTabsInWindow(2)
     const created: Array<{ windowId?: number; url?: string }> = []
     const create = stub.chrome.tabs.create
@@ -241,7 +215,6 @@ describe("closing the last tab of the last window", () => {
   })
 
   test("a replacement that can't be created keeps the tab, its group and its tracking", async () => {
-    usePlatform("linux")
     const [tabId] = await onlyTabsInWindow(1)
     const groupId = await stub.chrome.tabs.group({ tabIds: [tabId] })
     await stub.chrome.tabGroups.update(groupId, { title: `github${MARKER}` })
@@ -261,7 +234,6 @@ describe("closing the last tab of the last window", () => {
   })
 
   test("a hung Chrome call fails its close and the queue moves on", async () => {
-    usePlatform("linux")
     const [hung, other] = await onlyTabsInWindow(2)
     const get = stub.chrome.tabs.get
     stub.chrome.tabs.get = async (id) => {
@@ -281,7 +253,6 @@ describe("closing the last tab of the last window", () => {
   }, 20_000)
 
   test("a window lookup that hangs counts as the last window, so a new tab is created", async () => {
-    usePlatform("linux")
     const [tabId] = await onlyTabsInWindow(1)
     stub.state.getAllHangs = true
     const created: Array<{ windowId?: number }> = []
@@ -301,7 +272,6 @@ describe("closing the last tab of the last window", () => {
   }, 10_000)
 
   test("a popup as the last window gets a normal window instead of a tab in the popup", async () => {
-    usePlatform("linux")
     const popup = (await stub.chrome.windows.create({ type: "popup", url: "https://popup.example/", focused: false })).id
     const [tabId] = await onlyTabsInWindow(1, popup)
     await stub.chrome.windows.remove(window)
@@ -339,21 +309,33 @@ describe("closing the last tab of the last window", () => {
     }
   })
 
-  test("on macOS closing the last tab needs no replacement", async () => {
-    usePlatform("mac")
+  test("closing the last tab directly also leaves a plain tab first", async () => {
     const [tabId] = await onlyTabsInWindow(1)
-    const created: unknown[] = []
+    const created: Array<{ windowId?: number; url?: string }> = []
+    const order: string[] = []
     const create = stub.chrome.tabs.create
+    const remove = stub.chrome.tabs.remove
     stub.chrome.tabs.create = async (options) => {
+      order.push("create")
       created.push(options)
       return create(options)
     }
+    stub.chrome.tabs.remove = async (ids) => {
+      order.push("remove")
+      return remove(ids)
+    }
     try {
       await TabCleanup.closeAgentTab(tabId)
-      expect(created).toEqual([])
+      expect(order).toEqual(["create", "remove"])
+      // No url: the browser's new-tab page, not another agent page.
+      expect(created).toEqual([{ windowId: window }])
       expect(open(tabId)).toBe(false)
+      const [replacement] = await stub.chrome.tabs.query({ windowId: window })
+      expect(replacement!.groupId).toBe(-1)
+      expect(await TabCleanup.isTracked(replacement!.id!)).toBe(false)
     } finally {
       stub.chrome.tabs.create = create
+      stub.chrome.tabs.remove = remove
     }
   })
 })
@@ -468,6 +450,51 @@ describe("tracked tabs the relay doesn't have after a worker restart", () => {
     // The pinned tab stays open, so the mute browse set is undone.
     for (let i = 0; i < 20; i++) await settle()
     expect(stub.state.tabs.get(pinned)!.muted).toBe(false)
+  })
+
+  test("spares released agent tabs and keeps a tab tracked when closing fails", async () => {
+    const released = await agentTab(0)
+    await TabCleanup.setReleased(released, true)
+    const retry = await agentTab(0)
+    const remove = stub.chrome.tabs.remove
+    let failed = false
+    stub.chrome.tabs.remove = async (ids) => {
+      const list = Array.isArray(ids) ? ids : [ids]
+      if (!failed && list.includes(retry)) {
+        failed = true
+        throw new Error("Tabs cannot be edited right now")
+      }
+      return remove(ids)
+    }
+    try {
+      const closed = await TabCleanup.closeUnattached(() => false)
+      expect(closed).toEqual([])
+      expect(open(released)).toBe(true)
+      expect(await TabCleanup.isTracked(released)).toBe(true)
+      expect(open(retry)).toBe(true)
+      expect(await TabCleanup.isTracked(retry)).toBe(true)
+    } finally {
+      stub.chrome.tabs.remove = remove
+    }
+    // Retry succeeds on the next pass, while the released tab stays until idle cleanup.
+    const retried = await TabCleanup.closeUnattached(() => false)
+    expect(retried.map((tab) => tab.tabId)).toEqual([retry])
+    expect(open(released)).toBe(true)
+    // Normal idle cleanup still closes the released tab when its threshold elapses.
+    const idleClosed = await TabCleanup.cleanup({ minutes: 0 })
+    expect(idleClosed.map((tab) => tab.tabId)).toEqual([released])
+    expect(open(released)).toBe(false)
+  })
+
+  test("preserves released state in chrome.storage.local across a real worker restart", async () => {
+    const released = await agentTab(0)
+    await TabCleanup.setReleased(released, true)
+    // Re-importing with a cache-busting query simulates a fresh MV3 service worker restoring from chrome.storage.
+    const restarted = (await import(`../src/background/tab-cleanup?restart=${Date.now()}`)).TabCleanup
+    const closed = await restarted.closeUnattached(() => false)
+    expect(closed).toEqual([])
+    expect(open(released)).toBe(true)
+    expect(await restarted.isTracked(released)).toBe(true)
   })
 })
 

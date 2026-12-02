@@ -11,9 +11,9 @@ export const inspectActVerify = `Use one loop: inspect, act, verify.
 - Act with the narrowest stable control, and keep dependent steps in one \`execute\` while transient UI is open.
 - Verify with a fresh page read (\`page.url()\`, a heading, or a new snapshot). A click that returned, or a handoff the user acknowledged, is not proof the task succeeded.`
 
-const interactiveHandoffAdvice = `When only a person can proceed — login, 2FA, passkey, captcha or payment confirmation — call \`handoff("what the user should do")\` and wait. Pass \`start\` for an action that itself blocks. Never solve a captcha yourself and never retry-loop a blocked site; if a challenge is interactive or the site refuses the visit, hand off or stop and tell the user.`
+const interactiveHandoffAdvice = `When only a person can proceed — login, 2FA, passkey, captcha or payment confirmation — call \`handoff("what the user should do")\` and wait. Pass \`start\` for an action that itself blocks. Never retry-loop a blocked site; if a challenge is interactive or the site refuses the visit, hand off or stop and tell the user.`
 
-const unattendedHandoffAdvice = `Handoffs are disabled by default (${disableHandoffEnvironmentVariable}=0 turns them on). Handoff and demonstration return immediately with a warning. You can attempt to solve a captcha or challenge yourself. Never retry-loop a blocked site. If the attempt fails or the site refuses the visit, try another source and report the block.`
+const unattendedHandoffAdvice = `Handoffs are disabled by default (${disableHandoffEnvironmentVariable}=0 turns them on). Handoff and demonstration return immediately with a warning. Never retry-loop a blocked site. If a challenge blocks progress or the site refuses the visit, try another source and report the block.`
 
 export const handoffGuidance = (): string => handoffsDisabled() ? unattendedHandoffAdvice : interactiveHandoffAdvice
 

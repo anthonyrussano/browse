@@ -61,7 +61,7 @@ pub fn resolve_port(paths: &Paths) -> u16 {
         return port;
     }
     let configured = configured_port();
-    read_relay_state(paths, configured).filter(|s| crate::util::process_alive(s.pid)).map(|s| s.port).unwrap_or(DEFAULT_PORT)
+    read_relay_state(paths, configured).filter(|s| browse_core::sys::process_alive(s.pid)).map(|s| s.port).unwrap_or(DEFAULT_PORT)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub async fn probe(port: u16, timeout: Duration) -> PortOwner {
     match crate::client::request(port, "GET", "/version", &[], None, timeout).await {
         Ok(response) => {
             let body = response.json();
-            let browse = body.as_ref().is_some_and(|b| b["version"].is_string() && b["instanceId"].is_string());
+            let browse = body.as_ref().is_some_and(crate::protocol::is_browse_version);
             let starting = body.as_ref().is_some_and(|b| b["code"] == "relay-starting");
             if (response.status == 200 && browse) || (response.status == 503 && starting) { PortOwner::Browse } else { PortOwner::Other }
         }
@@ -105,7 +105,7 @@ pub async fn choose_port(paths: &Paths, configured: u16, pinned: bool, host: IpA
         return Ok(configured);
     }
     let timeout = Duration::from_millis(500);
-    if let Some(state) = read_relay_state(paths, configured).filter(|s| crate::util::process_alive(s.pid))
+    if let Some(state) = read_relay_state(paths, configured).filter(|s| browse_core::sys::process_alive(s.pid))
         && crate::client::version(state.port, timeout).await.is_some_and(|v| v["instanceId"] == state.instance_id.as_str()) {
             return Err(in_use(host, state.port));
         }

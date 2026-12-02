@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use browse_core::{Browser, CdpError, TabOptions, ToolContext};
+use browse_cdp::CdpError;
+use browse_core::{Browser, TabOptions, ToolContext};
 use futures_util::{SinkExt, StreamExt};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{Value, json};
@@ -20,9 +21,14 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::pairing;
 use crate::paths::Paths;
 use crate::serve::{RelayHandle, ServeOptions, start};
-use crate::util::{b64url, from_b64url, random_bytes};
+use browse_core::rand::{b64url, from_b64url, random_bytes};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[path = "drivers_tests.rs"]
+mod drivers_tests;
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -37,7 +43,7 @@ impl Drop for Harness {
 }
 
 async fn harness() -> Harness {
-    harness_at(Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", crate::util::random_hex(6))))).await
+    harness_at(Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", browse_core::rand::random_hex(6))))).await
 }
 
 async fn harness_at(paths: Paths) -> Harness {
@@ -76,13 +82,26 @@ async fn next(socket: &mut Socket) -> Value {
     }
 }
 
+/// What a modern fake extension announces in its hello. Older ones get a slice of this where a test needs one.
+const CAPABILITIES: &[&str] = &["tab-release", "tab-windows", "keep-open"];
+/// The fake extension's version, except where a test is about an older extension.
+const TEST_VERSION: &str = "9.9.9";
+
 fn hello(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>) -> Value {
+    hello_with_capabilities(profile, mode, nonce, ecdh, CAPABILITIES)
+}
+
+fn hello_with_capabilities(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>, capabilities: &[&str]) -> Value {
+    hello_versioned(profile, mode, nonce, ecdh, capabilities, TEST_VERSION)
+}
+
+fn hello_versioned(profile: &str, mode: &str, nonce: &str, ecdh: Option<&str>, capabilities: &[&str], version: &str) -> Value {
     let mut pairing = json!({ "nonce": nonce, "mode": mode });
     if let Some(key) = ecdh {
         pairing["ecdh"] = key.into();
     }
     json!({ "method": "hello", "params": {
-        "version": "9.9.9", "build": "test", "protocolVersion": 3, "capabilities": ["tab-release"],
+        "version": version, "build": "test", "protocolVersion": 3, "capabilities": capabilities,
         "profileId": profile, "profileName": "browse", "browser": "Chrome", "name": "Test Chrome", "pairing": pairing,
     } })
 }
@@ -93,11 +112,19 @@ fn origin() -> String {
 
 /// Pairs with an issued token, the way the extension does on every connection.
 async fn pair_with_token(port: u16, paths: &Paths, profile: &str) -> Socket {
+    pair_with_capabilities(port, paths, profile, CAPABILITIES).await
+}
+
+async fn pair_with_capabilities(port: u16, paths: &Paths, profile: &str, capabilities: &[&str]) -> Socket {
+    pair_versioned(port, paths, profile, capabilities, TEST_VERSION).await
+}
+
+async fn pair_versioned(port: u16, paths: &Paths, profile: &str, capabilities: &[&str], version: &str) -> Socket {
     let token = pairing::issue_browser_token(paths, profile, None, None).unwrap();
     let mut socket = connect(port, &origin()).await.unwrap();
     send(&mut socket, json!({ "method": "protocol", "params": { "protocolVersion": 3 } })).await;
     let nonce = b64url(&random_bytes::<32>());
-    send(&mut socket, hello(profile, "token", &nonce, None)).await;
+    send(&mut socket, hello_versioned(profile, "token", &nonce, None, capabilities, version)).await;
     let challenge = next(&mut socket).await;
     assert_eq!(challenge["method"], "auth.challenge", "{challenge}");
     let relay_nonce = challenge["params"]["nonce"].as_str().unwrap().to_string();
@@ -126,6 +153,10 @@ impl Seen {
 struct TargetAnswers {
     queued: HashMap<i64, VecDeque<String>>,
     held: HashMap<i64, Arc<Notify>>,
+    /// What `Page.enable` answers instead of succeeding, until the test clears it.
+    refuse: Option<String>,
+    /// Prefix for synthetic targetIds (defaults to "T").
+    target_prefix: Option<String>,
 }
 
 type TargetUrls = Arc<Mutex<TargetAnswers>>;
@@ -153,6 +184,7 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
         }
     });
     let record = seen.clone();
+    let settings = Mutex::new(json!({ "window": "current", "grouping": "shared", "groupCollapse": "auto", "idleMinutes": 10, "humanInput": "on", "muteTabs": "off", "handoffNotifications": "recording" }));
     tokio::spawn(async move {
         while let Some(Ok(message)) = stream.next().await {
             let Message::Text(text) = message else { continue };
@@ -164,12 +196,29 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                 "tabs.create" => {
                     let created = record.0.lock().unwrap().iter().filter(|c| c["method"] == "tabs.create").count() as i64;
                     let tab = next_tab + created - 1;
-                    json!({ "tabId": tab })
+                    // Window 500 + the tab's id, except a tab following two or more tabs, which says their windows
+                    // are 501 and 502 and goes in 502.
+                    match params["follow"].as_array() {
+                        Some(follow) if follow.len() > 1 => json!({ "tabId": tab, "windowId": 502, "rule": "followed", "windows": [502, 501] }),
+                        _ => json!({ "tabId": tab, "windowId": 500 + tab, "rule": "last-focused" }),
+                    }
+                }
+                "tabs.windows" => {
+                    let windows: serde_json::Map<String, Value> = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|tab| (tab.to_string(), json!(500 + tab))).collect();
+                    json!({ "windows": windows })
                 }
                 "debugger.attach" => {
                     json!({})
                 }
-                "settings.get" | "settings.set" => json!({ "settings": { "window": "current", "grouping": "shared", "groupCollapse": "auto", "idleMinutes": 10, "humanInput": "on", "muteTabs": "off", "handoffNotifications": "recording" } }),
+                "settings.get" | "settings.set" => {
+                    let mut settings = settings.lock().unwrap();
+                    if let Some(values) = params["values"].as_object() {
+                        for (key, value) in values {
+                            settings[key] = value.clone();
+                        }
+                    }
+                    json!({ "settings": settings.clone() })
+                }
                 "debugger.sendCommand" => match params["method"].as_str().unwrap_or("") {
                     "Target.getTargetInfo" => {
                         let tab = params["tabId"].as_i64().unwrap();
@@ -187,13 +236,26 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                             let _ = replies.send(json!({ "id": id, "error": "Target.getTargetInfo failed" }));
                             continue;
                         }
-                        json!({ "targetInfo": { "targetId": format!("T{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
+                        let prefix = urls.lock().unwrap().target_prefix.clone().unwrap_or_else(|| "T".into());
+                        json!({ "targetInfo": { "targetId": format!("{prefix}{tab}"), "type": "page", "url": url, "title": "", "attached": true } })
+                    }
+                    "Page.enable" => {
+                        let refusal = urls.lock().unwrap().refuse.clone();
+                        if let Some(message) = refusal {
+                            let _ = replies.send(json!({ "id": id, "error": message }));
+                            continue;
+                        }
+                        json!({})
                     }
                     "Runtime.evaluate" => json!({ "result": { "type": "number", "value": 42 } }),
                     "Network.getCookies" => json!({ "cookies": [{ "domain": "example.com" }, { "domain": "bank.com" }] }),
                     "Big.method" => json!({ "result": { "type": "string", "value": "x".repeat(params["params"]["bytes"].as_u64().unwrap_or(0) as usize) } }),
                     "Unattachable.method" => {
                         let _ = replies.send(json!({ "id": id, "error": "Cannot attach to this target." }));
+                        continue;
+                    }
+                    "Page.navigate" if params["params"]["url"] == "https://blocked.example/page" => {
+                        let _ = replies.send(json!({ "id": id, "error": format!("{}https://blocked.example/page", crate::relay::NAVIGATE_DETACHED) }));
                         continue;
                     }
                     "Protected.method" => {
@@ -224,6 +286,24 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+async fn eventually_within(what: &str, limit: Duration, check: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + limit;
+    while tokio::time::Instant::now() < deadline {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Waits for the tab's attached badge, then gives the best-effort commands sent beside it (`tabs.keepOpen` is
+/// spawned, not awaited) time to arrive, so "it never sends one" means something.
+async fn settled(seen: &Seen, tab: i64) {
+    eventually("the tab's attached badge", || seen.commands("action.setAttached").iter().any(|c| c["params"]["tabId"] == tab)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 #[tokio::test]
 async fn pairs_with_a_token_and_routes_cdp_per_tab_and_child_session() {
     let h = harness().await;
@@ -237,6 +317,7 @@ async fn pairs_with_a_token_and_routes_cdp_per_tab_and_child_session() {
         let st = relay.st();
         assert_eq!(st.links[0].id, "test-chrome");
         assert!(st.links[0].supports("tab-release"));
+        assert!(st.links[0].supports("keep-open"));
     }
 
     let browser = h.handle.browser();
@@ -246,6 +327,9 @@ async fn pairs_with_a_token_and_routes_cdp_per_tab_and_child_session() {
     assert_eq!(tab.options.browser.as_deref(), Some("test-chrome"));
     assert_eq!(seen.commands("tabs.create")[0]["params"], json!({ "url": "about:blank", "active": false }));
     assert_eq!(seen.commands("debugger.attach")[0]["params"]["tabId"], 7);
+    settled(&seen, 7).await;
+    eventually("the cleared keepOpen", || seen.commands("tabs.keepOpen").len() == 1).await;
+    assert_eq!(seen.commands("tabs.keepOpen")[0]["params"], json!({ "tabId": 7, "keepOpen": false }), "a default tab clears any stale flag: {:?}", seen.commands("tabs.keepOpen"));
     assert_eq!(seen.cdp("Target.setAutoAttach")[0]["params"]["params"], json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }));
     assert!(seen.cdp("Runtime.enable").is_empty(), "the relay never enables Runtime on its own");
 
@@ -383,7 +467,7 @@ async fn reclaims_tabs_and_releases_orphans_after_reconnect() {
     let h = harness().await;
     let port = h.handle.port();
     let relay = h.handle.relay.clone();
-    let held = crate::registry::PersistedTab { tab: 21, target_id: "T21".into(), browser_key: "profile-d".into(), opener: None, options: grouped("keeper"), created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 21, local_tab: Some(21), target_id: "T21".into(), browser_key: "profile-d".into(), opener: None, options: grouped("keeper"), created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T21".into(), held);
     let socket = pair_with_token(port, &h.paths, "profile-d").await;
     let (seen, events) = fake_extension(socket, 30);
@@ -438,7 +522,7 @@ async fn serves_the_tool_api_behind_the_token() {
 
 #[tokio::test]
 async fn disabled_handoff_and_demonstration_skip_without_browser_actions() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-unattended-test-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-unattended-test-{}", browse_core::rand::random_hex(6))));
     let h = harness_at_with_handoffs(paths, true).await;
     let socket = pair_with_token(h.handle.port(), &h.paths, "profile-unattended").await;
     let (seen, events) = fake_extension(socket, 9);
@@ -483,7 +567,7 @@ async fn the_client_name_decides_tools_and_instructions() {
     assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs"]);
     assert!(names(get("/tools", "opencode").await).contains(&"handoff".to_string()));
     let plain = get("/instructions", "opencode").await;
-    assert!(plain["instructions"].as_str().unwrap().contains("Tabs are the handle"), "{plain}");
+    assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
     let scripted = get("/instructions", "cursor").await;
     assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
 }
@@ -509,6 +593,43 @@ async fn navigation_respects_the_tab_allowlist() {
     events.send(json!({ "method": "debugger.event", "params": { "tabId": 9, "method": "Page.frameNavigated", "params": { "frame": { "id": "T9", "url": "https://evil.test/" } } } })).unwrap();
     eventually("the tab to be sent back", || seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")).await;
     assert!(relay.st().tabs[&9].warnings[0].contains("Domain allowlist"), "the tab carries the news to its next call");
+}
+
+/// A navigate call whose page the allowlist sends back ends with the allowlist's error right away; other calls keep
+/// getting it as a warning.
+#[tokio::test]
+async fn an_allowlist_block_ends_the_navigate_call_that_caused_it() {
+    let (h, _seen, events) = connected("profile-allow-nav", 300).await;
+    let relay = h.handle.relay.clone();
+    let strict = TabOptions { allowed_origins: Some(vec!["example.com".into()]), ..TabOptions::default() };
+    let tab = h.handle.browser().open_tab(None, &strict).await.unwrap().tab;
+    let running = |id: u64, tool: &str| {
+        let task = tokio::spawn(async { std::future::pending::<()>().await });
+        relay.inflight.lock().unwrap().insert(id, crate::relay::InFlight { tool: tool.into(), tab: Some(tab), since: std::time::Instant::now() });
+        relay.call_started(id, task.abort_handle(), None, None);
+        relay.st().calls.running.get_mut(&id).unwrap().tabs.insert(tab);
+        task
+    };
+    let leave = |url: &str| {
+        let main = relay.st().tabs[&tab].main_frame.clone().unwrap_or_else(|| relay.st().tabs[&tab].target_id.clone());
+        events.send(json!({ "method": "debugger.event", "params": { "tabId": tab, "method": "Page.frameNavigated", "params": { "frame": { "id": main, "url": url } } } })).unwrap();
+    };
+
+    let navigate = running(1, "navigate");
+    leave("https://evil.test/");
+    eventually("the navigate call to stop", || navigate.is_finished()).await;
+    let error = relay.st().calls.stopped.get(&1).cloned().unwrap_or_default();
+    assert!(error.starts_with(&format!("Domain allowlist: tab {tab} went to https://evil.test/")), "{error}");
+    assert!(relay.st().tabs[&tab].warnings.is_empty(), "the error carries the news, not a warning as well");
+    relay.call_finished(1);
+    relay.inflight.lock().unwrap().remove(&1);
+
+    let click = running(2, "click");
+    leave("https://evil.test/again");
+    eventually("the warning", || !relay.st().tabs[&tab].warnings.is_empty()).await;
+    assert!(!click.is_finished(), "only navigate calls end early");
+    relay.call_finished(2);
+    click.abort();
 }
 
 #[tokio::test]
@@ -539,18 +660,35 @@ async fn a_quiet_connected_client_does_not_keep_the_relay_from_going_idle() {
     relay.st().last_activity = std::time::Instant::now() - Duration::from_secs(60);
     assert!(!relay.idle(Duration::ZERO), "a running call still holds the relay");
     relay.call_finished(1);
-    assert!(relay.st().clients.contains(&std::process::id()), "the client that called is still alive");
+    assert!(relay.st().calls.clients.contains(&std::process::id()), "the client that called is still alive");
     assert!(relay.idle(Duration::ZERO), "a quiet connected client doesn't hold an update back");
     task.abort();
 }
 
 async fn connected(profile: &str, next_tab: i64) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
-    connected_with_urls(profile, next_tab, TargetUrls::default()).await
+    connected_with_capabilities(profile, next_tab, CAPABILITIES).await
+}
+
+async fn connected_with_capabilities(profile: &str, next_tab: i64, capabilities: &[&str]) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+    connected_with_urls_and_capabilities(profile, next_tab, TargetUrls::default(), capabilities).await
+}
+
+/// A connected fake extension with a chosen version: an extension that handles keepOpen but doesn't announce it.
+async fn connected_versioned(profile: &str, next_tab: i64, capabilities: &[&str], version: &str) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+    connected_with_urls_versioned(profile, next_tab, TargetUrls::default(), capabilities, version).await
 }
 
 async fn connected_with_urls(profile: &str, next_tab: i64, urls: TargetUrls) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+    connected_with_urls_and_capabilities(profile, next_tab, urls, CAPABILITIES).await
+}
+
+async fn connected_with_urls_and_capabilities(profile: &str, next_tab: i64, urls: TargetUrls, capabilities: &[&str]) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
+    connected_with_urls_versioned(profile, next_tab, urls, capabilities, TEST_VERSION).await
+}
+
+async fn connected_with_urls_versioned(profile: &str, next_tab: i64, urls: TargetUrls, capabilities: &[&str], version: &str) -> (Harness, Arc<Seen>, mpsc::UnboundedSender<Value>) {
     let h = harness().await;
-    let socket = pair_with_token(h.handle.port(), &h.paths, profile).await;
+    let socket = pair_versioned(h.handle.port(), &h.paths, profile, capabilities, version).await;
     let (seen, events) = fake_extension_with_urls(socket, next_tab, urls);
     events.send(json!({ "method": "ready" })).unwrap();
     let relay = h.handle.relay.clone();
@@ -616,7 +754,7 @@ async fn agents_in_parallel_never_touch_each_others_tabs() {
 #[test]
 #[should_panic(expected = "already held")]
 fn retaking_the_state_lock_panics_instead_of_deadlocking() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths,
         configured_port: 0,
@@ -626,6 +764,8 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
         build_id: String::new(),
         auto_update: None,
         handoffs_disabled: false,
+        firefox: None,
+        installed: None,
     })
     .unwrap();
     let held = relay.st();
@@ -637,7 +777,7 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
 
 #[test]
 fn the_state_lock_can_be_taken_again_once_released() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lock-{}", browse_core::rand::random_hex(6))));
     let config = |paths: Paths| crate::relay::RelayConfig {
         paths,
         configured_port: 0,
@@ -647,6 +787,8 @@ fn the_state_lock_can_be_taken_again_once_released() {
         build_id: String::new(),
         auto_update: None,
         handoffs_disabled: false,
+        firefox: None,
+        installed: None,
     };
     let one = crate::relay::Relay::new(config(paths.clone())).unwrap();
     let two = crate::relay::Relay::new(config(paths.clone())).unwrap();
@@ -664,7 +806,7 @@ fn the_state_lock_can_be_taken_again_once_released() {
 
 #[test]
 fn an_address_never_replaces_a_known_browser_name() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-names-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-names-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths: paths.clone(),
         configured_port: 0,
@@ -674,6 +816,8 @@ fn an_address_never_replaces_a_known_browser_name() {
         build_id: String::new(),
         auto_update: None,
         handoffs_disabled: false,
+        firefox: None,
+        installed: None,
     })
     .unwrap();
     let mut st = relay.st();
@@ -799,12 +943,47 @@ async fn an_announced_body_over_the_limit_is_refused_unread() {
 
 #[tokio::test]
 async fn version_reports_every_relay_as_managed() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-test-{}", browse_core::rand::random_hex(6))));
     let options = ServeOptions { port: Some(0), paths: paths.clone(), ..ServeOptions::default() };
     let handle = start(options, crate::tools()).await.unwrap();
     let (_, version) = http(handle.port(), "GET", "/version", None, None).await;
     assert_eq!(version["managed"], true);
+    assert!(crate::protocol::is_browse_version(&version), "{version}");
     handle.stop();
+    let _ = std::fs::remove_dir_all(&paths.data);
+}
+
+/// Playwriter's relay also defaults to 19988; this is its /version reply (#332). Neither it nor a reply with only
+/// `version` and `instanceId` is a browse relay's.
+#[test]
+fn only_browse_replies_are_browse_versions() {
+    assert!(!crate::protocol::is_browse_version(&json!({ "version": "0.12.0", "pid": 75049, "activeExecutes": 0 })));
+    assert!(!crate::protocol::is_browse_version(&json!({ "version": "0.12.0", "instanceId": "abc" })));
+    // The TypeScript relay's reply (cli/src/http-api.ts), which the Rust browse hands over from.
+    let typescript = json!({ "version": "0.0.17", "buildId": "x", "instanceId": "abc", "startedAt": "2026-11-01T00:00:00.000Z", "pid": 1, "managed": true, "shutdownProtocol": 2 });
+    assert!(crate::protocol::is_browse_version(&typescript));
+}
+
+/// With Playwriter's relay on a candidate port, an unpinned relay takes the next candidate instead of refusing to start.
+#[tokio::test]
+async fn a_playwriter_relay_on_a_candidate_port_is_skipped() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held = listener.local_addr().unwrap().port();
+    let body = json!({ "version": "0.12.0", "pid": 75049, "activeExecutes": 0 }).to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-playwriter-{}", browse_core::rand::random_hex(6))));
+    let host = std::net::IpAddr::from([127, 0, 0, 1]);
+    assert_eq!(crate::port::probe(held, Duration::from_secs(2)).await, crate::port::PortOwner::Other);
+    let chosen = crate::port::choose_port(&paths, held, false, host, Some(vec![held, free])).await.unwrap();
+    assert_eq!(chosen, free);
     let _ = std::fs::remove_dir_all(&paths.data);
 }
 
@@ -812,7 +991,7 @@ async fn version_reports_every_relay_as_managed() {
 /// outliving the aborted persister) must not recreate the registry after relay.json goes.
 #[test]
 fn a_persist_queued_after_the_final_one_does_nothing() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-final-persist-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-final-persist-{}", browse_core::rand::random_hex(6))));
     let relay = crate::relay::Relay::new(crate::relay::RelayConfig {
         paths: paths.clone(),
         configured_port: 0,
@@ -822,6 +1001,8 @@ fn a_persist_queued_after_the_final_one_does_nothing() {
         build_id: String::new(),
         auto_update: None,
         handoffs_disabled: false,
+        firefox: None,
+        installed: None,
     })
     .unwrap();
     relay.persist_now();
@@ -849,7 +1030,7 @@ async fn another_extensions_popup_blocks_the_tab_without_dropping_it() {
     assert_eq!(attached.method, "Page.frameAttached");
     let retracted = tokio::time::timeout(Duration::from_secs(2), subscription.recv()).await.unwrap().unwrap();
     assert_eq!((retracted.method.as_str(), retracted.params["frameId"].as_str()), ("Page.frameDetached", Some("PM")), "the extension's frame is retracted, its navigation hidden");
-    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).is_some_and(|t| t.protected_ui)).await;
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
 
     let error = cdp.send("Protected.method", json!({}), None).await.unwrap_err();
     assert!(error.to_string().contains("Another extension's popup"), "{error}");
@@ -858,7 +1039,43 @@ async fn another_extensions_popup_blocks_the_tab_without_dropping_it() {
     assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
 
     events.send(page("Page.frameDetached", json!({ "frameId": "PM" }))).unwrap();
-    eventually("the block to lift", || relay.st().tabs.get(&tab).is_some_and(|t| !t.protected_ui)).await;
+    eventually("the block to lift", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)).await;
+}
+
+/// Chrome reports a foreign extension frame taking over as target_closed and the extension attaches again. The relay
+/// sets the tab up again, which the same foreign frame can refuse: the tab stays, blocked, and is set up once it goes.
+#[tokio::test]
+async fn a_renewed_debugger_blocked_by_another_extension_keeps_the_tab() {
+    let answers = TargetUrls::default();
+    let (h, seen, events) = connected_with_urls("profile-renew-blocked", 55, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    answers.lock().unwrap().refuse = Some("Cannot access a chrome-extension:// URL of different extension".into());
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
+    eventually("the tab to be marked blocked", || relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| e.protected_ui)).await;
+
+    let enables = seen.cdp("Page.enable").len();
+    answers.lock().unwrap().refuse = None;
+    eventually_within("the tab to be set up again", Duration::from_secs(5), || {
+        seen.cdp("Page.enable").len() > enables && relay.st().tabs.get(&tab).and_then(|t| t.extension()).is_some_and(|e| !e.protected_ui)
+    })
+    .await;
+    assert!(relay.st().tabs.contains_key(&tab), "the tab stays the agent's");
+}
+
+#[tokio::test]
+async fn a_renewed_debugger_that_fails_for_another_reason_drops_the_tab() {
+    let answers = TargetUrls::default();
+    let (h, _seen, events) = connected_with_urls("profile-renew-failed", 56, answers.clone()).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    answers.lock().unwrap().refuse = Some("Internal error".into());
+    events.send(json!({ "method": "debugger.detached", "params": { "tabId": tab, "reason": "target_closed", "reattached": true } })).unwrap();
+    eventually("the tab to go", || !relay.st().tabs.contains_key(&tab)).await;
+    let error = browser.cdp(tab).await.err().unwrap().to_string();
+    assert!(error.contains("gone (Chrome detached browse from it)"), "{error}");
 }
 
 #[tokio::test]
@@ -897,6 +1114,90 @@ async fn tab_groups_follow_the_group_label() {
     assert_eq!(status["params"]["status"]["sessionId"], "orw-counter", "the extension names the agent by the group");
 }
 
+/// A labelled tab asks the extension to open beside that label's tabs (`follow`), so it goes where the user moved them.
+/// `newWindow` asks for a window of the tab's own once: the tab doesn't keep it, and later tabs follow the label there.
+#[tokio::test]
+async fn labelled_tabs_follow_their_label_and_new_window_is_one_tab_only() {
+    let (h, seen, _events) = connected("profile-follow", 90).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let local = |tab: i64| relay.st().browser_tab(tab).unwrap().1;
+    let create = |index: usize| seen.commands("tabs.create")[index]["params"].clone();
+    let first = browser.open_tab(None, &TabOptions { new_window: true, ..grouped("jobs") }).await.unwrap().tab;
+    assert_eq!(create(0)["newWindow"], true);
+    assert!(create(0).get("follow").is_none());
+    browser.open_tab(None, &grouped("other")).await.unwrap();
+    assert!(create(1).get("follow").is_none() && create(1).get("newWindow").is_none());
+    let second = browser.open_tab(None, &grouped("jobs")).await.unwrap().tab;
+    assert_eq!(create(2)["follow"], json!([local(first)]));
+    assert!(create(2).get("newWindow").is_none());
+    assert!(relay.st().tabs[&second].warnings.is_empty(), "one window: nothing to ask");
+    let third = browser.open_tab(None, &grouped("jobs")).await.unwrap().tab;
+    let mut both = vec![local(first), local(second)];
+    both.sort_unstable();
+    assert_eq!(create(3)["follow"], json!(both));
+    let warnings = relay.st().tabs[&third].warnings.clone();
+    assert!(warnings.iter().any(|w| w.contains("several windows (502, 501)") && w.contains("window 502") && w.contains("windowOf")), "{warnings:?}");
+    assert!(!relay.st().tabs[&first].options.new_window, "the tab doesn't keep newWindow, so its popups don't inherit it");
+    browser.open_tab(None, &TabOptions::default()).await.unwrap();
+    assert!(create(4).get("follow").is_none());
+}
+
+/// windowOf opens beside a named tab (numeric or chosen id); a missing one is refused before anything opens.
+#[tokio::test]
+async fn window_of_opens_beside_the_named_tab() {
+    let (h, seen, _events) = connected("profile-window-of", 110).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let anchor = relay.create_tab(None, &grouped("jobs"), None, Some("anchor")).await.unwrap();
+    let local = relay.st().browser_tab(anchor).unwrap().1;
+    browser.open_tab(None, &TabOptions { window_of: Some("anchor".into()), ..grouped("jobs") }).await.unwrap();
+    let params = seen.commands("tabs.create")[1]["params"].clone();
+    assert_eq!(params["beside"], local);
+    assert!(params.get("follow").is_none(), "the named window wins over the label");
+    browser.open_tab(None, &TabOptions { window_of: Some(anchor.to_string()), ..TabOptions::default() }).await.unwrap();
+    assert_eq!(seen.commands("tabs.create")[2]["params"]["beside"], local);
+    let missing = browser.open_tab(None, &TabOptions { window_of: Some("4242".into()), ..TabOptions::default() }).await.err().unwrap().to_string();
+    assert!(missing.contains("isn't one of your tabs"), "{missing}");
+    let both = browser.open_tab(None, &TabOptions { window_of: Some("anchor".into()), new_window: true, ..TabOptions::default() }).await.err().unwrap().to_string();
+    assert!(both.contains("not both"), "{both}");
+    assert_eq!(seen.commands("tabs.create").len(), 3);
+}
+
+/// `tabs` list and `tabs new` say which window each tab is in, from the extension.
+#[tokio::test]
+async fn tabs_list_shows_each_tabs_window() {
+    let (h, _seen, _events) = connected("profile-windows-list", 120).await;
+    let relay = h.handle.relay.clone();
+    let opened = crate::serve::call_tool(&relay, browse_core::ToolCallRequest { name: "tabs".into(), arguments: json!({ "action": "new", "group": "jobs" }) }, None).await.unwrap();
+    let opened = text(&serde_json::to_value(opened).unwrap());
+    let tab = opened["tab"].as_i64().unwrap();
+    let local = relay.st().browser_tab(tab).unwrap().1;
+    assert_eq!(opened["window"], 500 + local);
+    let listed = crate::serve::call_tool(&relay, browse_core::ToolCallRequest { name: "tabs".into(), arguments: json!({}) }, None).await.unwrap();
+    let listed = text(&serde_json::to_value(listed).unwrap());
+    assert_eq!(listed["tabs"][0]["window"], 500 + local, "{listed}");
+}
+
+/// An extension from before tab-windows ignores the new parameters, so the relay refuses newWindow and windowOf
+/// instead of reporting a tab placed where it wasn't asked, sends it no `follow`, and lists no windows.
+#[tokio::test]
+async fn an_older_extension_refuses_window_placement() {
+    let (h, seen, _events) = connected_with_capabilities("old-profile", 130, &["tab-release"]).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let refused = browser.open_tab(None, &TabOptions { new_window: true, ..grouped("jobs") }).await.err().unwrap().to_string();
+    assert!(refused.contains("too old") && refused.contains("Update"), "{refused}");
+    assert!(seen.commands("tabs.create").is_empty(), "nothing opened");
+    let first = browser.open_tab(None, &grouped("jobs")).await.unwrap().tab;
+    let refused = browser.open_tab(None, &TabOptions { window_of: Some(first.to_string()), ..TabOptions::default() }).await.err().unwrap().to_string();
+    assert!(refused.contains("too old"), "{refused}");
+    browser.open_tab(None, &grouped("jobs")).await.unwrap();
+    assert!(seen.commands("tabs.create").iter().all(|c| c["params"].get("follow").is_none()));
+    assert!(relay.tab_windows(&[first]).await.is_empty());
+    assert!(seen.commands("tabs.windows").is_empty());
+}
+
 /// A popup an agent's page opens is an agent tab too, with the opener's options, and its group closes with it.
 #[tokio::test]
 async fn popups_inherit_their_openers_options() {
@@ -923,6 +1224,44 @@ async fn popups_inherit_their_openers_options() {
     events.send(json!({ "method": "tabs.opened", "params": { "tabId": 97, "openerTabId": 96 } })).unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!relay.st().tabs.contains_key(&97));
+}
+
+/// `page.bringToFront()` goes through the tab's guarded CDP connection: off by default, so Page.bringToFront never
+/// reaches Chrome; with OPENCODE_BROWSER_ALLOW_FOREGROUND=1 it does.
+#[tokio::test]
+async fn bring_to_front_is_opt_in() {
+    let (h, seen, _events) = connected("profile-foreground", 110).await;
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    if crate::guardrails::env_on("OPENCODE_BROWSER_ALLOW_FOREGROUND") {
+        browser.bring_to_front(tab).await.unwrap();
+        eventually("Page.bringToFront to reach the extension", || !seen.cdp("Page.bringToFront").is_empty()).await;
+    } else {
+        let error = browser.bring_to_front(tab).await.unwrap_err().to_string();
+        assert!(error.contains("OPENCODE_BROWSER_ALLOW_FOREGROUND=1"), "{error}");
+        assert!(seen.cdp("Page.bringToFront").is_empty(), "Page.bringToFront was sent without the switch");
+    }
+}
+
+/// A read-only tab refuses `bring_to_front` before the foreground switch is consulted, and nothing reaches Chrome.
+#[tokio::test]
+async fn bring_to_front_refuses_read_only_without_sending() {
+    let (h, seen, _events) = connected("profile-foreground-read-only", 111).await;
+    let browser = h.handle.browser();
+    let options = TabOptions { read_only: true, ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let error = browser.bring_to_front(tab).await.unwrap_err().to_string();
+    assert!(error.contains("read-only"), "{error}");
+    assert!(seen.cdp("Page.bringToFront").is_empty(), "a read-only tab sent Page.bringToFront");
+}
+
+/// A tab browse doesn't know is refused before any CDP command is built.
+#[tokio::test]
+async fn bring_to_front_rejects_unknown_tabs() {
+    let (h, seen, _events) = connected("profile-foreground-unknown", 112).await;
+    let error = h.handle.browser().bring_to_front(4242).await.unwrap_err().to_string();
+    assert!(error.contains("isn't a browse tab"), "{error}");
+    assert!(seen.cdp("Page.bringToFront").is_empty(), "an unknown tab sent Page.bringToFront");
 }
 
 /// A popup attaches before its first navigation commits and reports no URL yet: that is nothing to check, so it stays
@@ -1105,43 +1444,26 @@ async fn lent_tabs_are_used_by_id_and_given_back() {
     assert!(text(&serde_json::to_value(&output).unwrap())["outcome"] == "continued", "the toolbar button continues a handoff first");
 }
 
-/// Page.close on a lent tab gives it back, like Target.closeTarget: the user keeps it.
+/// Unified RelayTabPolicy refuses restricted schemes, javascript: URLs, and private IPs on extension tabs at the
+/// TabDriver boundary — identical to direct tabs — without reaching Chrome.
 #[tokio::test]
-async fn page_close_releases_a_lent_tab() {
-    let (h, seen, events) = connected("profile-page-close-lent", 500).await;
-    let relay = h.handle.relay.clone();
+async fn extension_tab_driver_enforces_unified_navigation_policy() {
+    let (h, seen, _events) = connected("profile-unified-policy", 500).await;
     let browser = h.handle.browser();
-    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 55 } })).unwrap();
-    eventually("the lent tab", || relay.st().tabs.contains_key(&55)).await;
-    let cdp = browser.cdp(55).await.unwrap();
-    assert_eq!(cdp.send("Page.close", json!({}), None).await.unwrap(), json!({}));
-    assert!(!relay.st().tabs.contains_key(&55), "a lent tab is released, not closed");
-    assert!(seen.commands("debugger.detach").iter().any(|c| c["params"]["tabId"] == 55));
-    assert!(seen.commands("tabs.remove").iter().all(|c| c["params"]["tabId"] != 55), "a lent tab is never closed");
-    assert!(seen.cdp("Page.close").is_empty(), "Page.close is not forwarded to the debugger");
-}
-
-/// Page.close closes an agent's tab through the relay, and a child session can't close the page it belongs to.
-#[tokio::test]
-async fn page_close_closes_an_agent_tab_and_refuses_child_sessions() {
-    let (h, seen, _events) = connected("profile-page-close-agent", 500).await;
-    let relay = h.handle.relay.clone();
-    let browser = h.handle.browser();
-    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    let cdp = browser.cdp(tab).await.unwrap();
-    let refused = cdp.send("Page.close", json!({}), Some("CHILD")).await.unwrap_err();
-    assert!(matches!(refused, CdpError::Protocol(ref message) if message.contains("Page.close needs the tab's own page session")), "{refused:?}");
-    assert!(relay.st().tabs.contains_key(&tab), "a child session can't close the tab");
-    assert_eq!(cdp.send("Page.close", json!({}), None).await.unwrap(), json!({}));
-    assert!(!relay.st().tabs.contains_key(&tab));
-    assert!(seen.commands("tabs.remove").iter().any(|c| c["params"]["tabId"] == tab));
-    assert!(seen.cdp("Page.close").is_empty(), "Page.close is not forwarded to the debugger");
+    let options = TabOptions { allowed_origins: Some(vec!["*.example.com".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let driver = browser.tab_driver(tab).await.unwrap();
+    for bad in ["chrome://settings", "javascript:alert(1)", "http://127.0.0.1/", "https://evil.test/"] {
+        let err = driver.navigate(bad, None).await.unwrap_err();
+        assert!(matches!(err, browse_core::DriverError::Refused(_)), "{bad}: {err:?}");
+    }
+    assert!(seen.cdp("Page.navigate").is_empty(), "refused navigations must never reach Chrome");
 }
 
 /// Agent tabs, with their ids, options and group, survive a relay restart; the old session catalog is removed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_tabs_survive_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-restart-{}", crate::util::random_hex(6))));
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-restart-{}", browse_core::rand::random_hex(6))));
     let first = harness_at(paths.clone()).await;
     let socket = pair_with_token(first.handle.port(), &paths, "profile-restart").await;
     let (_seen, events) = fake_extension(socket, 150);
@@ -1268,6 +1590,20 @@ async fn a_tab_stuck_on_an_error_page_says_so() {
 }
 
 #[tokio::test]
+async fn a_navigation_that_detaches_the_debugger_says_where_the_tab_is() {
+    let (h, _seen, _events) = connected("profile-nav-detached", 185).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let cdp = browser.cdp(tab).await.unwrap();
+    let error = cdp.send("Page.navigate", json!({ "url": "https://blocked.example/page" }), None).await.unwrap_err().to_string();
+    assert!(error.contains("blocked the page") && error.contains("https://blocked.example/page"), "{error}");
+    assert!(!error.contains("Detached while handling command"), "{error}");
+    assert_eq!(relay.st().tabs.get(&tab).map(|t| t.url.clone()).as_deref(), Some("https://blocked.example/page"), "the tab list shows where the tab is");
+    assert!(browser.cdp(tab).await.is_ok(), "the tab stays the agent's");
+}
+
+#[tokio::test]
 async fn a_lost_tab_is_reported_instead_of_replaced_by_a_blank_one() {
     let (h, seen, events) = connected("profile-lost", 190).await;
     let relay = h.handle.relay.clone();
@@ -1282,7 +1618,7 @@ async fn a_lost_tab_is_reported_instead_of_replaced_by_a_blank_one() {
 }
 
 fn rss_mb() -> f64 {
-    crate::util::release_memory();
+    crate::host::release_memory();
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     status.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
 }
@@ -1347,7 +1683,7 @@ async fn one_client_exiting_stops_only_its_own_calls() {
     crate::serve::sweep_clients(&relay).await;
     assert!(relay.st().handoffs.contains_key(&tab), "another process exiting doesn't stop this one's handoff");
     assert!(!waiting.is_finished());
-    assert_eq!(relay.st().clients.iter().copied().collect::<Vec<_>>(), vec![live]);
+    assert_eq!(relay.st().calls.clients.iter().copied().collect::<Vec<_>>(), vec![live]);
 
     // A call whose own process exited is stopped, naming that process.
     relay.finish_handoff(tab, "continued");
@@ -1408,7 +1744,7 @@ async fn a_cancelled_call_stops() {
     let call = request("handoff", json!({ "message": "wait", "tab": tab, "timeoutSeconds": 30 }));
     let output = tokio::time::timeout(Duration::from_secs(5), crate::serve::call_tool_keyed(&relay, call, None, Some("key-2".into()))).await.unwrap().unwrap();
     assert!(output.is_error && text(&output).contains("cancelled"), "{}", text(&output));
-    assert!(!relay.st().cancelled_calls.contains_key("key-2"));
+    assert!(!relay.st().calls.cancelled.contains_key("key-2"));
     assert!(!relay.st().handoffs.contains_key(&tab));
     let (status, _) = http(port, "POST", "/tools/cancel", Some(&token), Some(json!({}))).await;
     assert_eq!(status, 400);
@@ -1431,10 +1767,7 @@ async fn close_takes_idle_tabs_and_whole_groups() {
     // idleMinutes alone picks no tabs: closing needs explicit ids or a group.
     let (_, refused) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": { "action": "close", "idleMinutes": 0 } }))).await;
     assert_eq!(refused["isError"], true, "{refused}");
-    assert!(
-        refused["content"][0]["text"].as_str().is_some_and(|t| t.contains("Say which tabs to close")),
-        "{refused}"
-    );
+    assert!(refused["content"][0]["text"].as_str().is_some_and(|t| t.contains("Say which tabs to close")), "{refused}");
     // Tabs used just now aren't idle for a minute.
     let fresh = browser.open_tab(None, &grouped("tidy")).await.unwrap().tab;
     let (_, kept) = http(port, "POST", "/tools/call", Some(&token), Some(json!({ "name": "tabs", "arguments": { "action": "close", "group": "tidy", "idleMinutes": 1 } }))).await;
@@ -1461,7 +1794,7 @@ async fn closing_a_tab_yourself_warns_nothing() {
 async fn a_call_naming_a_tab_waits_for_the_reconnecting_browser() {
     let h = harness().await;
     let relay = h.handle.relay.clone();
-    let held = crate::registry::PersistedTab { tab: 41, target_id: "T41".into(), browser_key: "profile-restart".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 41, local_tab: Some(41), target_id: "T41".into(), browser_key: "profile-restart".into(), opener: None, options: TabOptions::default(), created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T41".into(), held);
     let browser = h.handle.browser();
     let call = {
@@ -1521,6 +1854,89 @@ async fn a_chosen_id_is_get_or_create_and_listed_with_the_callers_id() {
     assert_eq!(seen.commands("tabs.create").len(), 1, "a refused id opens nothing");
 }
 
+/// A tab with a handoff waits on the user: `tabs` and `status` say so, with the message and since when, and
+/// stop saying so once it finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_handoff_is_listed_with_its_message_and_clears_after() {
+    let (h, _seen, _events) = connected("profile-handoff-listing", 310).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let waiting = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let quiet = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let call = {
+        let relay = relay.clone();
+        tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "finish the checkout", "tab": waiting, "timeoutSeconds": 30 })).await })
+    };
+    eventually("the handoff", || relay.st().handoffs.contains_key(&waiting)).await;
+
+    let entry = |listed: &Value, tab: i64| listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == tab).cloned().unwrap();
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
+    let on = entry(&listed, waiting);
+    assert_eq!(on["handoff"]["message"], "finish the checkout", "{on}");
+    assert!(on["handoff"]["startedAt"].as_str().is_some_and(|time| time.ends_with('Z')), "ISO 8601 UTC like lastUsed: {on}");
+    assert_eq!(on["busy"], true, "{on}");
+    assert!(entry(&listed, quiet).get("handoff").is_none(), "a tab with no handoff says nothing about one: {listed}");
+
+    // `status` lists the same shape from the same state.
+    let status = text(&serde_json::to_value(tool(&relay, "status", json!({})).await).unwrap());
+    assert_eq!(entry(&status, waiting)["handoff"], on["handoff"], "{status}");
+    assert!(entry(&status, quiet).get("handoff").is_none(), "{status}");
+
+    // It clears with the handoff, not by being copied into the listing.
+    relay.finish_handoff(waiting, "continued");
+    tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
+    assert!(entry(&listed, waiting).get("handoff").is_none(), "the handoff finished: {listed}");
+}
+
+/// POST /tabs/show (`browse show`) brings a tab with a handoff waiting to the front, and no other tab: the agent
+/// already asked for the user there, so it gives agents no new way to take the user's focus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_tab_waiting_on_the_user_is_brought_to_the_front() {
+    let (h, seen, _events) = connected("profile-handoff-show", 320).await;
+    let relay = h.handle.relay.clone();
+    let port = h.handle.port();
+    let token = h.handle.token().to_string();
+    let browser = h.handle.browser();
+    let waiting = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let quiet = browser.open_tab(None, &TabOptions::default()).await.unwrap().tab;
+    let raised = || seen.cdp("Page.bringToFront").len();
+
+    let (status, none) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({}))).await;
+    assert_eq!(status, 404, "{none}");
+    assert!(none["error"].as_str().unwrap().contains("No tab is waiting"), "{none}");
+
+    let call = {
+        let relay = relay.clone();
+        tokio::spawn(async move { tool(&relay, "handoff", json!({ "message": "approve the payment", "tab": waiting, "timeoutSeconds": 30 })).await })
+    };
+    eventually("the handoff", || relay.st().handoffs.contains_key(&waiting)).await;
+
+    let (status, refused) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({ "tab": quiet }))).await;
+    assert_eq!(status, 404, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("isn't waiting on you"), "{refused}");
+    assert_eq!(raised(), 0, "a tab with no handoff is never raised");
+
+    let (status, shown) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({ "tab": waiting }))).await;
+    assert_eq!(status, 200, "{shown}");
+    assert_eq!(shown["tab"], waiting, "{shown}");
+    assert_eq!(shown["handoff"]["message"], "approve the payment", "{shown}");
+    let sent = seen.cdp("Page.bringToFront");
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["params"]["tabId"], waiting, "the waiting tab: {sent:?}");
+
+    // With no tab named, the only one waiting.
+    let (status, only) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({}))).await;
+    assert_eq!((status, &only["tab"]), (200, &json!(waiting)), "{only}");
+    assert_eq!(http(port, "POST", "/tabs/show", None, Some(json!({ "tab": waiting }))).await.0, 401);
+
+    relay.finish_handoff(waiting, "continued");
+    tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap();
+    let (status, _) = http(port, "POST", "/tabs/show", Some(&token), Some(json!({ "tab": waiting }))).await;
+    assert_eq!(status, 404, "the handoff finished");
+    assert_eq!(raised(), 2);
+}
+
 #[tokio::test]
 async fn a_numeric_tab_id_sent_as_a_string_is_the_tab() {
     let (h, _seen, _events) = connected("profile-numeric-string", 350).await;
@@ -1542,120 +1958,6 @@ async fn a_numeric_tab_id_sent_as_a_string_is_the_tab() {
         assert!(refused.is_error, "{bad}: {}", tool_text(&refused));
         assert!(tool_text(&refused).contains(expected), "{bad}: {}", tool_text(&refused));
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chosen_id_survives_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-stable-{}", crate::util::random_hex(6))));
-    let first = harness_at(paths.clone()).await;
-    let socket = pair_with_token(first.handle.port(), &paths, "profile-stable").await;
-    let (_seen, events) = fake_extension(socket, 300);
-    events.send(json!({ "method": "ready" })).unwrap();
-    let relay = first.handle.relay.clone();
-    eventually("the browser", || relay.st().connected()).await;
-    let named = tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await;
-    let named = text(&serde_json::to_value(&named).unwrap())["tab"].as_i64().unwrap();
-    let plain = first.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    assert_ne!(named, plain);
-    relay.persist_now();
-    first.handle.stop();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    std::mem::forget(first);
-
-    // The relay starts again. Its registry comes back from disk and the browser announces the same tabs by their
-    // Chrome ids, so both the relay ids and the chosen id agents know them by come back.
-    let second = harness_at(paths.clone()).await;
-    let socket = pair_with_token(second.handle.port(), &paths, "profile-stable").await;
-    let (_seen, events) = fake_extension(socket, 300);
-    events.send(json!({ "method": "debugger.attached", "params": { "tabId": named, "agent": true } })).unwrap();
-    events.send(json!({ "method": "debugger.attached", "params": { "tabId": plain, "agent": true } })).unwrap();
-    events.send(json!({ "method": "ready" })).unwrap();
-    let relay = second.handle.relay.clone();
-    eventually("the restored tabs", || relay.st().tabs.contains_key(&named) && relay.st().tabs.contains_key(&plain)).await;
-    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
-    let entry = listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == named).unwrap();
-    assert_eq!(entry["id"], "work-mail", "the chosen id comes back with the tab");
-    assert_eq!(entry["url"], "about:blank");
-}
-
-#[tokio::test]
-async fn a_lent_tab_survives_a_relay_restart() {
-    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-lent-stable-{}", crate::util::random_hex(6))));
-    let first = harness_at(paths.clone()).await;
-    let socket = pair_with_token(first.handle.port(), &paths, "profile-lent-stable").await;
-    let (_seen, events) = fake_extension(socket, 700);
-    events.send(json!({ "method": "ready" })).unwrap();
-    events.send(json!({ "method": "toolbar.clicked", "params": { "tabId": 700 } })).unwrap();
-    let relay = first.handle.relay.clone();
-    eventually("the lent tab", || relay.st().tabs.contains_key(&700)).await;
-    relay.persist_now();
-    first.handle.stop();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    std::mem::forget(first);
-
-    let second = harness_at(paths.clone()).await;
-    let socket = pair_with_token(second.handle.port(), &paths, "profile-lent-stable").await;
-    let (_seen, events) = fake_extension(socket, 700);
-    events.send(json!({ "method": "debugger.attached", "params": { "tabId": 700 } })).unwrap();
-    events.send(json!({ "method": "ready" })).unwrap();
-    let relay = second.handle.relay.clone();
-    eventually("the lent tab to come back", || relay.st().tabs.contains_key(&700)).await;
-    let listed = second.handle.browser().tabs().await.unwrap();
-    let entry = listed.iter().find(|t| t.tab == 700).unwrap();
-    assert!(entry.lent);
-    assert_eq!(entry.chosen, None);
-}
-
-#[tokio::test]
-async fn a_chosen_tab_closes_when_idle_like_any_other() {
-    let (h, _seen, _events) = connected("profile-chosen-idle", 400).await;
-    let relay = h.handle.relay.clone();
-    let named = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap())["tab"].as_i64().unwrap();
-    let plain = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    {
-        let mut st = relay.st();
-        for tab in [named, plain] {
-            let entry = st.tabs.get_mut(&tab).unwrap();
-            entry.last_used = std::time::Instant::now() - Duration::from_secs(3_600);
-        }
-    }
-    let idle = relay.idle_tabs(Duration::from_secs(60));
-    assert!(idle.iter().any(|(tab, _)| *tab == named), "a chosen id closes when idle: {idle:?}");
-    assert!(idle.iter().any(|(tab, _)| *tab == plain), "other idle tabs still close: {idle:?}");
-    let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail", "idleMinutes": 0 })).await).unwrap());
-    assert_eq!(closed["closed"], json!([named]), "{closed}");
-    assert!(!relay.st().tabs.contains_key(&named));
-}
-
-#[tokio::test]
-async fn keep_open_tabs_survive_idle_cleanup() {
-    let (h, seen, _events) = connected("profile-keep-open", 405).await;
-    let relay = h.handle.relay.clone();
-    let kept = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "keep-me", "keepOpen": true })).await).unwrap())["tab"].as_i64().unwrap();
-    let normal = h.handle.browser().open_tab(None, &TabOptions::default()).await.unwrap().tab;
-    assert!(seen.commands("tabs.create")[0]["params"]["keepOpen"].as_bool().unwrap(), "the extension is told, so its own cleanup keeps it");
-    let listed = text(&serde_json::to_value(tool(&relay, "tabs", json!({})).await).unwrap());
-    let entry = listed["tabs"].as_array().unwrap().iter().find(|t| t["tab"] == kept).unwrap();
-    assert_eq!(entry["keepOpen"], true, "tabs list shows the option: {entry}");
-    {
-        let mut st = relay.st();
-        for tab in [kept, normal] {
-            let entry = st.tabs.get_mut(&tab).unwrap();
-            entry.last_used = std::time::Instant::now() - Duration::from_secs(3_600);
-        }
-    }
-    let idle = relay.idle_tabs(Duration::from_secs(60));
-    assert!(!idle.iter().any(|(tab, _)| *tab == kept), "a keepOpen tab stays: {idle:?}");
-    assert!(idle.iter().any(|(tab, _)| *tab == normal), "a normal tab still closes: {idle:?}");
-    let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "keep-me", "idleMinutes": 0 })).await).unwrap());
-    assert_eq!(closed["closed"], json!([]), "{closed}");
-
-    // Asking again with a different keepOpen updates the stored option and says so.
-    let updated = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "keep-me", "keepOpen": false })).await).unwrap());
-    assert_eq!(updated["existed"], true);
-    assert!(updated["note"].as_str().unwrap().contains("keepOpen is now off"), "{updated}");
-    let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "keep-me", "idleMinutes": 0 })).await).unwrap());
-    assert_eq!(closed["closed"], json!([kept]), "with keepOpen off, idle cleanup closes it again: {closed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1702,9 +2004,12 @@ async fn closing_a_chosen_tab_frees_its_id() {
     let closed = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "close", "tab": "work-mail" })).await).unwrap());
     assert_eq!(closed["closed"], json!([first]), "{closed}");
     assert!(!relay.st().tabs.contains_key(&first));
+    let gone = relay.resolve_chosen_tab("work-mail").unwrap_err().to_string();
+    assert!(gone.starts_with("`work-mail` is gone (it was closed with the tabs tool)."), "{gone}");
     let reopened = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "work-mail" })).await).unwrap());
     assert_ne!(reopened["tab"], first, "the id is freed and opens a new tab");
     assert_eq!(reopened["id"], "work-mail");
+    assert_eq!(relay.resolve_chosen_tab("work-mail").unwrap(), reopened["tab"].as_i64().unwrap(), "the live tab wins over the gone one");
     assert_eq!(seen.commands("tabs.create").len(), 2);
 }
 
@@ -1743,7 +2048,7 @@ async fn a_read_only_tab_away_from_its_browser_still_refuses_input() {
     assert!(output.is_error && refused.contains("browse blocked select") && refused.contains("read-only"), "{refused}");
 
     // A tab held across a relay restart keeps its options too, before its browser reconnects.
-    let held = crate::registry::PersistedTab { tab: 91, target_id: "T91".into(), browser_key: "profile-held".into(), opener: None, options, created_at: String::new(), chosen: None, lent: false };
+    let held = crate::registry::PersistedTab { tab: 91, local_tab: Some(91), target_id: "T91".into(), browser_key: "profile-held".into(), opener: None, options, created_at: String::new(), chosen: None, lent: false };
     relay.st().restorable.insert("T91".into(), held);
     assert!(h.handle.browser().read_only(91).await, "a held tab keeps its read-only options");
 }
@@ -1776,4 +2081,180 @@ async fn chosen_ids_are_unique_across_two_browsers_and_new_takes_the_browser_opt
     let other = text(&serde_json::to_value(tool(&relay, "tabs", json!({ "action": "new", "id": "second-id", "browser": "test-chrome-2" })).await).unwrap());
     assert_ne!(other["tab"], named);
     assert_eq!(second_seen.commands("tabs.create").len(), 1);
+}
+
+#[test]
+fn a_chrome_hello_is_named_helium_only_when_helium_is_the_one_that_could_send_it() {
+    use crate::handshake::{Brand, helium_among};
+    let brand = |list: &[&str]| helium_among(&list.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+    // Helium says it is Google Chrome; with no other browser here that says so, it's Helium.
+    assert_eq!(brand(&["Helium"]), Brand::Is("Helium".into()));
+    assert_eq!(brand(&["Helium", "Helium", "Microsoft Edge", "Chromium"]), Brand::Is("Helium".into()));
+    // No Helium: the hello's word stands, whichever other browsers are here.
+    assert_eq!(brand(&["Vivaldi"]), Brand::Hello);
+    assert_eq!(brand(&["Brave"]), Brand::Hello);
+    assert_eq!(brand(&[]), Brand::Hello);
+    // Helium and another browser that may say "Chrome": can't tell.
+    assert_eq!(brand(&["Google Chrome", "Helium"]), Brand::Unsure);
+    assert_eq!(brand(&["Google Chrome Beta", "Helium"]), Brand::Unsure);
+    assert_eq!(brand(&["Helium", "Vivaldi"]), Brand::Unsure);
+}
+
+#[test]
+fn an_unsure_brand_keeps_a_browser_named_helium() {
+    use crate::handshake::{Brand, browser_label};
+    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Helium on box"), "box"), "Helium");
+    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Chrome on box"), "box"), "Chrome");
+    assert_eq!(browser_label(&Brand::Unsure, "Chrome", Some("Work"), "box"), "Chrome", "a name cleared in settings isn't kept");
+    assert_eq!(browser_label(&Brand::Unsure, "Chrome", None, "box"), "Chrome");
+    assert_eq!(browser_label(&Brand::Is("Helium".into()), "Chrome", Some("Chrome on box"), "box"), "Helium");
+    assert_eq!(browser_label(&Brand::Hello, "Brave", Some("Helium on box"), "box"), "Brave");
+}
+
+#[tokio::test]
+async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
+    use crate::handshake::{Brand, browser_label, local_brand};
+    let relay_with = |paths: &Paths, installed: crate::relay::InstalledBrowsers| {
+        crate::relay::Relay::new(crate::relay::RelayConfig {
+            paths: paths.clone(),
+            configured_port: 0,
+            port: 0,
+            host: "127.0.0.1".into(),
+            version: "0".into(),
+            build_id: String::new(),
+            auto_update: None,
+            handoffs_disabled: false,
+            firefox: None,
+            installed: Some(installed),
+        })
+        .unwrap()
+    };
+    let paths = Paths::rooted(std::env::temp_dir().join(format!("browse-relay-brand-{}", browse_core::rand::random_hex(6))));
+    let relay = relay_with(&paths, Arc::new(|| vec!["Helium".to_string()]));
+    let local: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let remote: std::net::SocketAddr = "192.0.2.1:1".parse().unwrap();
+    let hello = |params: Value| json!({ "method": "hello", "params": params });
+    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Chrome" }))).await, Brand::Is("Helium".into()));
+    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Chrome", "name": "Work" }))).await, Brand::Hello, "its own name");
+    assert_eq!(local_brand(&relay, &remote, &hello(json!({ "browser": "Chrome" }))).await, Brand::Hello, "another computer");
+    assert_eq!(local_brand(&relay, &local, &hello(json!({ "browser": "Brave" }))).await, Brand::Hello, "not Chrome");
+
+    // A lookup that fails is unsure, and a browser already named Helium keeps its name and id.
+    let failing = relay_with(&paths, Arc::new(|| panic!("the browser list could not be read")));
+    let brand = local_brand(&failing, &local, &hello(json!({ "browser": "Chrome" }))).await;
+    assert_eq!(brand, Brand::Unsure);
+    let mut st = failing.st();
+    let first = st.identify(&paths, "k", "Helium on box", false);
+    let previous = st.known.get("k").map(|known| known.name.clone());
+    let label = browser_label(&brand, "Chrome", previous.as_deref(), "box");
+    assert_eq!(st.identify(&paths, "k", &format!("{label} on box"), false), first);
+    assert_eq!(first.0, "helium-box");
+    drop(st);
+    let _ = std::fs::remove_dir_all(&paths.data);
+}
+
+#[tokio::test]
+async fn wildcard_allowlist_blanks_document_from_private_ip_on_network_response() {
+    let (h, seen, events) = connected("profile-rebinding", 530).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let options = TabOptions { allowed_origins: Some(vec!["*.example.com".into()]), ..TabOptions::default() };
+    let tab = browser.open_tab(None, &options).await.unwrap().tab;
+    let main_frame = relay.st().tabs[&tab].main_frame.clone().unwrap();
+    events
+        .send(json!({
+            "method": "debugger.event",
+            "params": {
+                "tabId": tab,
+                "method": "Network.responseReceived",
+                "params": {
+                    "type": "Document",
+                    "frameId": main_frame,
+                    "response": { "url": "https://rebind.example.com/", "remoteIPAddress": "127.0.0.1" }
+                }
+            }
+        }))
+        .unwrap();
+    eventually("private-ip blanking", || {
+        seen.cdp("Page.navigate").iter().any(|c| c["params"]["params"]["url"] == "about:blank")
+    })
+    .await;
+    assert!(relay.st().tabs[&tab].warnings.iter().any(|w| w.contains("private address 127.0.0.1")));
+}
+
+#[tokio::test]
+async fn extension_tab_handoff_blocks_agent_input_and_focus_emulation() {
+    let (h, seen, events) = connected("profile-handoff-guard", 510).await;
+    let relay = h.handle.relay.clone();
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+    let driver = browser.tab_driver(tab).await.unwrap();
+
+    // Simulate a prior call holding focus emulation before the handoff begins.
+    browser.set_busy(tab, "prior", true);
+    relay.focus_for_call(tab).await;
+    assert!(relay.st().tabs[&tab].is_focused());
+
+    // Start a handoff on the extension tab and wait until it is registered.
+    let handoff_relay = relay.clone();
+    let handoff_task = tokio::spawn(async move {
+        handoff_relay.run_handoff(tab, "Sign in", Duration::from_secs(30)).await
+    });
+    eventually("handoff active", || relay.st().handoffs.contains_key(&tab)).await;
+
+    // Starting the handoff releases any already-held focus emulation and focus_for_call stands down.
+    assert!(!relay.st().tabs[&tab].is_focused());
+    eventually("focus emulation disabled", || {
+        seen.cdp("Emulation.setFocusEmulationEnabled")
+            .last()
+            .is_some_and(|c| c["params"]["params"]["enabled"] == json!(false))
+    })
+    .await;
+    relay.focus_for_call(tab).await;
+    assert!(!relay.st().tabs[&tab].is_focused());
+
+    // Both Browser::check_input (for JS-backed tools like select/scroll/upload) and GuardedTabDriver refuse input.
+    let select_err = browser.check_input(tab, "select").await.unwrap_err();
+    assert!(select_err.contains("handoff is waiting"), "{select_err}");
+    let scroll_err = browser.check_input(tab, "scroll").await.unwrap_err();
+    assert!(scroll_err.contains("handoff is waiting"), "{scroll_err}");
+    let emu_err = driver.emulate(browse_core::Emulation::Offline(true)).await.unwrap_err();
+    assert!(emu_err.to_string().contains("handoff is waiting"), "{emu_err}");
+    let key = || browse_core::KeyEvent { down: true, key: "a".into(), code: "KeyA".into(), text: "a".into(), modifiers: browse_core::Modifiers::default(), mac: false };
+    let key_err = driver.key(key()).await.unwrap_err();
+    assert!(key_err.to_string().contains("handoff is waiting"), "{key_err}");
+    assert!(seen.cdp("Input.dispatchKeyEvent").is_empty());
+
+    // Completing the handoff lifts the input block.
+    let handoff_id = relay.st().handoffs[&tab].id.clone();
+    events.send(json!({ "method": "handoff.completed", "params": { "tabId": tab, "handoffId": handoff_id } })).unwrap();
+    let res = handoff_task.await.unwrap().unwrap();
+    assert_eq!(res.outcome, "continued");
+    browser.check_input(tab, "select").await.unwrap();
+    driver.key(key()).await.unwrap();
+    assert_eq!(seen.cdp("Input.dispatchKeyEvent").len(), 1);
+}
+
+#[tokio::test]
+async fn recording_busy_publishes_recording_flag_on_page_status() {
+    let (h, seen, _events) = connected("profile-recording-status", 520).await;
+    let browser = h.handle.browser();
+    let tab = browser.open_tab(Some("about:blank"), &TabOptions::default()).await.unwrap().tab;
+
+    // Even when the tab is already busy from another key (or a running tool call), toggling "recording" refreshes
+    // pageStatus.set so the extension suppresses in-page cards during recordings.
+    browser.set_busy(tab, "network", true);
+    browser.set_busy(tab, "recording", true);
+    eventually("recording status sent", || {
+        seen.commands("pageStatus.set").iter().any(|c| c["params"]["status"]["recording"] == json!(true))
+    })
+    .await;
+
+    browser.set_busy(tab, "recording", false);
+    eventually("recording cleared", || {
+        seen.commands("pageStatus.set")
+            .last()
+            .is_some_and(|c| c["params"]["status"].get("recording").is_none())
+    })
+    .await;
 }

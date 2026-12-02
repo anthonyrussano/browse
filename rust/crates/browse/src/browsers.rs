@@ -69,6 +69,7 @@ pub fn browsers() -> Vec<Browser> {
             Browser { name: "Brave", user_data: local.join("BraveSoftware/Brave-Browser/User Data"), launch: installs("BraveSoftware\\Brave-Browser\\Application\\brave.exe") },
             Browser { name: "Opera", user_data: roaming.join("Opera Software/Opera Stable"), launch: installs("Programs\\Opera\\opera.exe") },
             Browser { name: "Vivaldi", user_data: local.join("Vivaldi/User Data"), launch: installs("Vivaldi\\Application\\vivaldi.exe") },
+            Browser { name: "Helium", user_data: local.join("imput/Helium/User Data"), launch: installs("imput\\Helium\\Application\\chrome.exe") },
         ];
     }
     let config = crate::setup::config_home();
@@ -123,12 +124,16 @@ pub fn detect(browsers: &[Browser]) -> Vec<Match> {
     found
 }
 
-pub fn on_path(name: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ""] } else { &[""] };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
-        .find(|file| file.is_file())
+/// The browsers here with a profile that has the extension enabled, for the relay to tell whether a hello saying
+/// "Chrome" came from Helium (which says it is Chrome).
+pub fn with_extension() -> Vec<String> {
+    let all = browsers();
+    let mut names: Vec<String> = detect(&all).into_iter().filter(|m| m.enabled).map(|m| all[m.browser].name.to_string()).collect();
+    names.dedup();
+    names
 }
+
+pub use browse_core::sys::on_path;
 
 fn spawn(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> bool {
     Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()

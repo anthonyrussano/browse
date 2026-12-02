@@ -5,6 +5,10 @@ use serde_json::{Map, Value, json};
 
 pub const AGENT_KEYS: [&str; 7] = ["window", "grouping", "groupCollapse", "idleMinutes", "humanInput", "muteTabs", "handoffNotifications"];
 
+/// Labs features: off unless the user turns them on in the extension's options page (the `labs` of its `settings`
+/// event). Their tools are left out of tool lists, and refuse, while off in every connected browser.
+pub const LABS: [&str; 1] = ["pdf"];
+
 pub struct Spec {
     pub label: &'static str,
     pub values: &'static [&'static str],
@@ -23,8 +27,9 @@ pub fn spec(key: &str) -> Option<Spec> {
     })
 }
 
-pub const SECURITY_VARIABLES: [&str; 5] = [
+pub const SECURITY_VARIABLES: [&str; 6] = [
     "OPENCODE_BROWSER_ALLOW_ALL_COOKIES",
+    "OPENCODE_BROWSER_ALLOW_REMOTE_DRIVERS",
     "OPENCODE_BROWSER_ALLOW_FOREGROUND",
     "OPENCODE_BROWSER_ALLOW_ALL_STORAGE",
     "OPENCODE_BROWSER_ALLOW_FILE_URLS",
@@ -148,6 +153,12 @@ pub fn to_extension(changes: &[(String, String)]) -> Value {
 
 fn lookup<'a>(settings: &'a [(String, String)], key: &str) -> &'a str {
     settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+/// Idle timeout parsed from canonical settings (`"never"` / `0` -> `None`).
+pub fn idle_ttl(stored: &[(String, String)]) -> Option<std::time::Duration> {
+    let minutes = lookup(stored, "idleMinutes").parse::<u64>().ok()?;
+    (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)))
 }
 
 pub fn report(stored: &[(String, String)]) -> Value {
