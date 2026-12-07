@@ -91,11 +91,14 @@ export class SessionNavigationGuard {
     return `browse blocked ${options.method}: session ${options.sessionId} has a domain allowlist and ${decision.reason}. Ask the user before widening it (session_allowlist / \`session allow\`).`
   }
 
-  /** Apply the session's allowlist to a popup the relay just attached. */
-  popupAttached(target: NavigationGuardTarget): void {
-    if (!this.enforced(target)) return
+  /** Apply the session's allowlist to a popup the relay just attached; false when it was closed or blanked. */
+  popupAttached(target: NavigationGuardTarget): boolean {
+    if (!this.enforced(target)) return true
     this.freshPopups.add(target.tabId)
-    this.observeCommittedUrl(target, target.targetInfo.url)
+    // A popup attaches before its first navigation commits and reports no URL yet. Like about:blank, that is not a
+    // document to check: staying fresh makes the guard decide on the first document that really commits.
+    if (target.targetInfo.url === "") return true
+    return this.observeCommittedUrl(target, target.targetInfo.url)
   }
 
   /**

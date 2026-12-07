@@ -1,0 +1,137 @@
+//! What an MCP client sees, decided here so the MCP proxy only forwards the client's name (CLIENT_HEADER): OpenCode
+//! composes plain tools in its own code mode; other clients get `execute` plus `status` and `tabs`.
+//! A client can ask for a surface itself (`browse mcp --tools`, sent as TOOLS_HEADER), and
+//! OPENCODE_BROWSER_TOOLS=plain|execute|all on the relay overrides both. A caller that names no client (the CLI) gets
+//! every tool.
+
+use browse_core::ToolSpec;
+
+const INSTRUCTIONS: &str = include_str!("instructions.md");
+const EXECUTE_INSTRUCTIONS: &str = include_str!("instructions-execute.md");
+const EXECUTE: &str = "execute";
+/// What clients without a code mode see: `execute` for the browser work, and the tools to look around and clean up.
+const EXECUTE_SURFACE: &[&str] = &[EXECUTE, "status", "tabs"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    Plain,
+    Execute,
+    All,
+}
+
+impl Surface {
+    /// `plain`, `execute` or `all` (any case); None for anything else.
+    pub fn parse(name: &str) -> Option<Surface> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "plain" => Some(Surface::Plain),
+            "execute" => Some(Surface::Execute),
+            "all" => Some(Surface::All),
+            _ => None,
+        }
+    }
+}
+
+/// The surface for a client by its `clientInfo.name` and the surface it asked for (`requested`, from
+/// `browse mcp --tools`), honoring OPENCODE_BROWSER_TOOLS.
+pub fn for_client(client: &str, requested: Option<&str>) -> Surface {
+    choose(std::env::var("OPENCODE_BROWSER_TOOLS").ok().as_deref(), requested, client)
+}
+
+/// OPENCODE_BROWSER_TOOLS first, then what the client asked for, then its name. A value that isn't a surface counts as
+/// unset.
+fn choose(global: Option<&str>, requested: Option<&str>, client: &str) -> Surface {
+    if let Some(surface) = global.and_then(Surface::parse).or_else(|| requested.and_then(Surface::parse)) {
+        return surface;
+    }
+    // OpenCode sends clientInfo { name: "opencode" }.
+    if client.to_ascii_lowercase().contains("opencode") { Surface::Plain } else { Surface::Execute }
+}
+
+/// The tools a client sees; `client` None (the CLI, a health check) sees them all.
+pub fn tools(client: Option<&str>, requested: Option<&str>, specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    match client.map(|client| for_client(client, requested)).unwrap_or(Surface::All) {
+        Surface::All => specs,
+        Surface::Plain => specs.into_iter().filter(|s| s.name != EXECUTE).collect(),
+        Surface::Execute => EXECUTE_SURFACE.iter().filter_map(|name| specs.iter().find(|s| s.name == *name).cloned()).collect(),
+    }
+}
+
+/// Leaves out the tools of Labs features that are off (`on` says which are on).
+pub fn labs(specs: Vec<ToolSpec>, on: impl Fn(&str) -> bool) -> Vec<ToolSpec> {
+    specs.into_iter().filter(|spec| !crate::settings::LABS.contains(&spec.name.as_str()) || on(&spec.name)).collect()
+}
+
+/// The MCP server instructions when no relay is running yet.
+pub fn instructions(client: &str, requested: Option<&str>) -> String {
+    instructions_for_mode(client, requested, browse_core::handoffs_disabled())
+}
+
+pub(crate) fn instructions_for_mode(client: &str, requested: Option<&str>, disabled: bool) -> String {
+    let (template, attended) = match for_client(client, requested) {
+        Surface::Plain => (INSTRUCTIONS, "When only a person can proceed, call `handoff` with the `tab` and what the user should do, and wait. Hand off interactive challenges and never retry-loop a blocked site."),
+        Surface::Execute | Surface::All => (EXECUTE_INSTRUCTIONS, "When only a person can proceed, call `handoff(\"what the user should do\")` and wait. Pass `start` for an action that itself blocks. Hand off interactive challenges and never retry-loop a blocked site."),
+    };
+    let advice = if disabled { browse_core::UNATTENDED_GUIDANCE } else { attended };
+    template.replace("{{handoff}}", advice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn guidance_matches_handoff_mode_for_both_surfaces() {
+        for (client, requested) in [("opencode", None), ("codex", None), ("codex", Some("plain")), ("opencode", Some("execute"))] {
+            let unattended = instructions_for_mode(client, requested, true);
+            assert!(unattended.contains("Handoffs are disabled by default"));
+            assert!(unattended.contains("Never retry-loop a blocked site"));
+            let attended = instructions_for_mode(client, requested, false);
+            assert!(attended.contains("Hand off interactive challenges"));
+            assert!(!attended.contains("Handoffs are disabled by default"));
+        }
+    }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec { name: name.into(), description: String::new(), input_schema: json!({}), output_schema: None }
+    }
+
+    #[test]
+    fn labs_tools_are_listed_only_when_on() {
+        let all = || ["navigate", "pdf"].map(spec).to_vec();
+        let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(labs(all(), |_| false)), ["navigate"]);
+        assert_eq!(names(labs(all(), |lab| lab == "pdf")), ["navigate", "pdf"]);
+    }
+
+    #[test]
+    fn opencode_gets_plain_tools_and_others_execute() {
+        assert_eq!(choose(None, None, "opencode"), Surface::Plain);
+        assert_eq!(choose(None, None, "OpenCode-desktop"), Surface::Plain);
+        assert_eq!(choose(None, None, "claude-code"), Surface::Execute);
+        assert_eq!(choose(None, None, ""), Surface::Execute);
+        assert_eq!(choose(Some("all"), None, "opencode"), Surface::All);
+        assert_eq!(choose(Some("EXECUTE"), None, "opencode"), Surface::Execute);
+        let all = || ["status", "tabs", "navigate", "click", "execute", "settings"].map(spec).to_vec();
+        let names = |list: Vec<ToolSpec>| list.into_iter().map(|s| s.name).collect::<Vec<_>>();
+        if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_none() {
+            assert_eq!(names(tools(Some("opencode"), None, all())), ["status", "tabs", "navigate", "click", "settings"]);
+            assert_eq!(names(tools(Some("claude-code"), None, all())), ["execute", "status", "tabs"]);
+            assert_eq!(names(tools(Some("codex"), Some("plain"), all())), ["status", "tabs", "navigate", "click", "settings"]);
+            assert!(instructions("opencode", None).contains("navigate"));
+            assert!(instructions("cursor", None).contains("execute"));
+            assert!(instructions("cursor", Some("plain")).contains("navigate"));
+        }
+        assert_eq!(names(tools(None, None, all())).len(), 6, "the CLI sees every tool");
+    }
+
+    #[test]
+    fn a_client_can_ask_for_its_surface_and_the_relay_setting_wins() {
+        assert_eq!(choose(None, Some("plain"), "codex"), Surface::Plain);
+        assert_eq!(choose(None, Some("Execute"), "opencode"), Surface::Execute);
+        assert_eq!(choose(None, Some("all"), "codex"), Surface::All);
+        assert_eq!(choose(Some("execute"), Some("plain"), "codex"), Surface::Execute, "OPENCODE_BROWSER_TOOLS wins");
+        assert_eq!(choose(None, Some("bogus"), "opencode"), Surface::Plain, "an unknown value falls back to the name");
+        assert_eq!(choose(Some("bogus"), Some("plain"), "claude-code"), Surface::Plain);
+    }
+}

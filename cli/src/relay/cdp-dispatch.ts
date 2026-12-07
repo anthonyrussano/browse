@@ -11,7 +11,6 @@ import {
   replayChildTargetsForParent,
   replayTargetCreated,
 } from "../cdp/shims.ts"
-import { ghostCursorCommandMethod, type GhostCursorTabs } from "../ghost-cursor.ts"
 import { clearDeviceMetricsOverride, type DeviceMetricsOverrides } from "../cdp/emulation.ts"
 import { beforeInput } from "../execute/human-input.ts"
 import { isCdpRequest, parseJsonObject, type CdpRequest, type JsonObject } from "../protocol.ts"
@@ -36,7 +35,6 @@ export function createCdpDispatcher(options: {
   readonly cdpRuntime: CdpRuntime<WebSocket>
   readonly shutdownControl: RelayShutdown
   readonly navigationGuard: SessionNavigationGuard
-  readonly ghostCursor: GhostCursorTabs
   readonly tabActivity: TabActivity
   readonly deviceMetricsOverrides: DeviceMetricsOverrides
   readonly mainFrameIdsByTab: Map<number, string>
@@ -63,7 +61,6 @@ export function createCdpDispatcher(options: {
     cdpRuntime,
     shutdownControl,
     navigationGuard,
-    ghostCursor,
     tabActivity,
     deviceMetricsOverrides,
     mainFrameIdsByTab,
@@ -98,11 +95,6 @@ export function createCdpDispatcher(options: {
     const route = cdpRouter.session(socket, sessionId)
     return route && cdpRuntime.frameTreeResponse(socket, route, () => clientRoutesSession(socket, sessionId))
   }
-
-  const applyGhostCursorMouseEvent = Effect.fnUntraced(function* (mouseOptions: { readonly tabId: number; readonly message: CdpRequest }) {
-    if (mouseOptions.message.method !== "Input.dispatchMouseEvent") return
-    yield* ghostCursor.mouseEvent(mouseOptions.tabId, mouseOptions.message.params)
-  })
 
   // A hidden tab can leave Page.captureScreenshot pending until another capture reaches it. The nudge is what releases
   // it, and Chromium answers every pending capture with the surface's bitmap tiled out to its own size, so the nudge
@@ -260,6 +252,24 @@ export function createCdpDispatcher(options: {
       yield* closeTargetByTargetId(targetId)
       return { success: true }
     }
+    if (message.method === "Page.close") {
+      // Playwright sends Page.close for page.close({ runBeforeUnload: true }), and a raw session can send it too.
+      // Forwarding it to chrome.debugger would close the tab directly, bypassing the ownership and last-window checks
+      // Target.closeTarget gets. Close the page's target the same way instead.
+      const target = message.sessionId === undefined
+        ? undefined
+        : cdpRouter.targetInfo(socket, { sessionId: message.sessionId })
+      if (!target || !("owner" in target)) {
+        return yield* Effect.fail(new Error(`Page.close needs a page's CDP session: ${message.sessionId ?? "no session"} is unknown, a frame or a worker`))
+      }
+      if (target.owner === "user") {
+        yield* detachTab(target.tabId)
+        relayLog("target.released", { tabId: target.tabId, reason: "Page.close on a user tab" })
+        return {}
+      }
+      yield* closeTargetByTargetId(target.targetInfo.targetId)
+      return {}
+    }
     if (message.method === "Target.detachFromTarget") {
       const childSessionId = getString(message.params, "sessionId")
       if (childSessionId) cdpClients.detach(socket, childSessionId)
@@ -271,12 +281,28 @@ export function createCdpDispatcher(options: {
       catch: (error) => error instanceof Error ? error : new Error(String(error)),
     })
     const { tabId } = route
+    // Fetch events are delivered through the tab's root announcement, so a client attached only to a child, or one
+    // that detached the root, cannot answer them. Refuse instead of owning interception nobody can continue.
+    if (message.method === "Fetch.enable") {
+      const rootSessionId = registry.tabTargets.get(tabId)?.sessionId
+      if (!rootSessionId || !cdpClients.hasSession(socket, rootSessionId)) {
+        return yield* Effect.fail(new Error("Fetch.enable requires this client to be attached to the tab's root target; attach the tab before enabling request interception."))
+      }
+      // Recorded at forwarding time, before the command can race a release: a client that enabled Fetch can answer
+      // its paused requests even if the send fails. The guard above refused read-only clients already.
+      cdpClients.markInterceptionOwner(socket, tabId, route.chromeSessionId)
+    }
     tabActivity.touch(tabId)
+    // Dropping this client's ownership is local even when the disable itself is suppressed: another client still
+    // owning the same session keeps Chrome's interception on, and its later disconnect releases the tab.
+    if (message.method === "Fetch.disable") {
+      cdpClients.clearInterceptionOwner(socket, tabId, route.chromeSessionId, false)
+      if (cdpClients.hasInterceptionOwner(tabId, route.chromeSessionId)) return {}
+    }
     const executingSession = cdpClients.sessionId(socket)
     if (executingSession && sessions.isExecuting(executingSession)) {
       yield* tabActivity.focus(tabId, executingSession)
     }
-    if (message.method === ghostCursorCommandMethod) return yield* ghostCursor.command(tabId, message.params)
     // A page's CDP sessions are aliases onto the tab's chrome.debugger session, so a clear from
     // context.newCDPSession(page) already reaches the session that set the override; repeating it
     // covers Chrome dropping one that races the set's visible-size update. Emulation only applies
@@ -325,14 +351,11 @@ export function createCdpDispatcher(options: {
     }
     const sessionId = message.sessionId
     const announced = sessionId !== undefined && cdpClients.hasSession(socket, sessionId)
-    yield* Effect.all([
-      applyGhostCursorMouseEvent({ tabId, message }).pipe(Effect.ignore),
-      Effect.promise(() =>
-        beforeInput(tabId, command.method, command.params, route.chromeSessionId === undefined, (method, params) =>
-          Effect.runPromise(sendDebuggerCommand({ ...command, method, params })),
-        browsers.browserTab(tabId)?.link.humanInput).catch(() => undefined),
-      ),
-    ], { concurrency: "unbounded", discard: true })
+    yield* Effect.promise(() =>
+      beforeInput(tabId, command.method, command.params, route.chromeSessionId === undefined, (method, params) =>
+        Effect.runPromise(sendDebuggerCommand({ ...command, method, params })),
+      browsers.browserTab(tabId)?.link.humanInput).catch(() => undefined),
+    )
     const result = yield* (message.method === "Runtime.enable" && sessionId
       ? cdpRuntime.enable(route, command.params, () => clientRoutesSession(socket, sessionId) && (!announced || cdpClients.hasSession(socket, sessionId)), announced ? socket : undefined)
       : command.method === "Page.captureScreenshot" && route.chromeSessionId === undefined

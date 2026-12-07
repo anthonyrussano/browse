@@ -14,7 +14,8 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
   const [pending, setPending] = createSignal(false)
   const [result, setResult] = createSignal<RelayResult>()
 
-  // The field shows where the extension connects (localhost:19988 for this computer), unless the user is editing it.
+  // The field shows where the extension connects (the port the worker found a relay on, else localhost:19988),
+  // unless the user is editing it.
   createEffect(() => {
     const relay = props.relay.state()?.relay
     if (relay === undefined || edited()) return
@@ -49,6 +50,8 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         <Field>
           <Field.Label>Relay address</Field.Label>
           <TextInput
+            appearance="large"
+            surface="layer-1"
             value={address()}
             onInput={(event) => {
               setEdited(true)
@@ -62,6 +65,8 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         <Field>
           <Field.Label>Pairing code</Field.Label>
           <TextInput
+            appearance="large"
+            surface="layer-1"
             value={code()}
             onInput={(event) => setCode(event.currentTarget.value)}
             placeholder="XXXX-XXXX"
@@ -76,7 +81,7 @@ export function RelayForm(props: { relay: Relay; help?: boolean; remote?: boolea
         </p>
       </Show>
       <div class="actions">
-        <Button type="submit" variant="contrast" disabled={pending()}>
+        <Button type="submit" variant="contrast" size="large" disabled={pending()}>
           {pending() ? "Connecting…" : "Connect"}
         </Button>
       </div>

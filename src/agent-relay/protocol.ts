@@ -1,13 +1,42 @@
-// The extension side of the browse relay's protocol (version 2). The relay (cli/src/relay.ts)
-// runs agent sessions for the browse MCP server and the browse CLI, and drives tabs through this extension.
-// Keep it in step with cli/src/protocol.ts and cli/src/recording-protocol.ts.
+// The extension side of the browse relay's protocol (version 3). The Rust relay
+// (rust/crates/browse-relay/src/protocol.rs) runs agent sessions for the browse MCP server and CLI, and drives tabs
+// through this extension. Checked for parity with Rust by scripts/release-check.ts.
 
 type JsonPrimitive = string | number | boolean | null
 type JsonValue = JsonPrimitive | JsonValue[] | { readonly [key: string]: JsonValue }
 export type JsonObject = { readonly [key: string]: JsonValue }
 
-/** The relay's default port (cli/src/relay-helpers.ts defaultPort). */
+/** Used by the extension worker, the relay handshake and the public /version probe. */
+export const extensionProtocolVersion = 3
+/** The extension can keep a released agent tab open and tracked for idle cleanup (`debugger.detach` release). */
+export const extensionCapabilityTabRelease = "tab-release"
+/** The extension places a new tab by `newWindow`, `beside` and `follow`, and answers `tabs.windows`. */
+export const extensionCapabilityTabWindows = "tab-windows"
+/** The extension can hold a tab past its own idle cleanup (`tabs.keepOpen`, `keepOpen` on `tabs.create`). */
+export const extensionCapabilityKeepOpen = "keep-open"
+/** The extension answers `tabs.pages`: the url and title of tabs whose debugger is detached. */
+export const extensionCapabilityTabPages = "tab-pages"
+
+export const unpackedExtensionId = "afeafocngkodbmaipcngoamamfmekgfo"
+export const unpackedReloadAdvice = "Reload browse on your browser's extensions page (↻)."
+// A close reason, not an RPC. Older workers just see extension-older; newer workers verify the build locally.
+export const checkoutReloadPrefix = "Extension protocol incompatible: extension-older; reload "
+
+/** The relay's default port (rust/crates/browse-relay/src/protocol.rs DEFAULT_PORT). */
 export const defaultRelayPort = 19988
+
+/**
+ * The ports an unpinned relay falls back to when another program holds 19988, in the order it tries them. Must match
+ * rust/crates/browse-relay/src/protocol.rs FALLBACK_PORTS (19989 is Browser Control's, so it is skipped there and here).
+ */
+export const relayFallbackPorts = [19990, 19991, 19992, 19993, 19994, 19995, 19996, 19997] as const
+
+/** Every port a browse relay can listen on, in the order the extension dials and scans them. */
+export const relayPorts: readonly number[] = [defaultRelayPort, ...relayFallbackPorts]
+
+/** A port that can be a browse relay's: the default or a fallback. Anything else is ignored as a pairing hint. */
+export const relayPortHint = (value: unknown): number | undefined =>
+  typeof value === "number" && relayPorts.includes(value) ? value : undefined
 
 /**
  * Chrome's minimum alarm period. A disconnected extension's MV3 worker sleeps until this alarm fires, so the
@@ -33,6 +62,9 @@ const commandMethods = [
   "debugger.sendCommand",
   "tabs.create",
   "tabs.remove",
+  "tabs.keepOpen",
+  "tabs.windows",
+  "tabs.pages",
   "tabs.group",
   "tabs.ungroup",
   "action.setAttached",
@@ -40,10 +72,6 @@ const commandMethods = [
   "pageStatus.set",
   "pageStatus.clear",
   "runtime.reload",
-  "recording.start",
-  "recording.stop",
-  "recording.status",
-  "recording.cancel",
   "tabs.cleanup",
   "update.notice",
   "relay.settings",
@@ -92,26 +120,4 @@ export function pageStatusFromJson(value: unknown): PageStatus | undefined {
     ...(typeof handoffId === "string" ? { handoffId } : {}),
     ...(value.recording === true ? { recording: true } : {}),
   }
-}
-
-// Recording data streams to the relay as binary frames: "BCRD", version, flags, header length, tab id,
-// sequence, payload length, then the payload. A final frame has an empty payload.
-export const maxRecordingFramePayloadBytes = 4 * 1024 * 1024
-
-export function encodeRecordingFrame(frame: { tabId: number; sequence: number; final: boolean; payload: Uint8Array }) {
-  if (frame.payload.byteLength > maxRecordingFramePayloadBytes)
-    throw new Error(`Recording frame payload exceeds ${maxRecordingFramePayloadBytes} bytes`)
-  if (frame.final && frame.payload.byteLength !== 0) throw new Error("Final recording frame must have an empty payload")
-  if (!frame.final && frame.payload.byteLength === 0) throw new Error("Recording data frame must have a payload")
-  const encoded = new Uint8Array(20 + frame.payload.byteLength)
-  encoded.set([0x42, 0x43, 0x52, 0x44], 0)
-  const view = new DataView(encoded.buffer)
-  view.setUint8(4, 1)
-  view.setUint8(5, frame.final ? 1 : 0)
-  view.setUint16(6, 20)
-  view.setUint32(8, frame.tabId)
-  view.setUint32(12, frame.sequence)
-  view.setUint32(16, frame.payload.byteLength)
-  encoded.set(frame.payload, 20)
-  return encoded
 }

@@ -10,20 +10,27 @@ import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
 import { Menu } from "@opencode/ui/menu"
 import { TextInput } from "@opencode/ui/text-input"
-import { unpackedExtensionId, unpackedReloadAdvice } from "../../cli/src/protocol"
-import { firstRunStep, relayProbeResult, shouldProbe, type FirstRunStep, type RelayProbe } from "./first-run"
+import { relayPorts, unpackedExtensionId, unpackedReloadAdvice } from "../agent-relay/protocol"
+import { probeRelayPort, type RelayProbe } from "../agent-relay/probe"
+import { cliUpdateCommand, cliUpdateNotice } from "../shared/protocol"
+import { cliUpdateText } from "./describe"
+import { firstRunStep, shouldProbe, type FirstRunStep } from "./first-run"
+import { pairingLink } from "./pairing-link"
 import { TRY_PROMPT, checklist } from "./checklist"
 import { installCommand, installMethod, installMethods, remoteInstallMethod, remoteInstallMethods, type InstallMethod } from "./install"
 import { RelayForm } from "./relay-form"
 import { applyColorScheme, Brand, createFlash, createRelay, Note, Rich, type Relay } from "./ui"
 import "./onboarding.css"
 
-// `browse install` opens the setup page with a one-time code in the fragment (welcome.html#code=…, which
-// forwards here) for a store build (cli/src/setup.ts pairStoreExtension). Take it, then drop it from the URL (address
-// bar and history) before anything else.
-let fragmentCode = /^#code=([0-9A-Za-z-]{8,9})$/.exec(location.hash)?.[1]
+// `browse install` opens the setup page with a one-time code in the fragment (welcome.html#code=…, which forwards
+// here), plus the relay's port when it isn't 19988, for a store build (cli/src/setup.ts pairStoreExtension). Take
+// them, then drop the whole fragment from the URL (address bar and history) before anything else.
+const link = pairingLink(location.hash)
+let fragmentCode = link?.code
+const fragmentPort = link?.port
 const installTab = !!fragmentCode
-if (/^#(code|ticket|pair)=/.test(location.hash)) history.replaceState(null, "", location.pathname + location.search)
+if (link !== undefined || /^#(code|ticket|pair)=/.test(location.hash))
+  history.replaceState(null, "", location.pathname + location.search)
 
 const settingsUrl = () => chrome.runtime.getURL("settings.html")
 const AGENT_PROMPT = `Set up browse so you can use my Chrome: run ${installCommand}`
@@ -65,7 +72,12 @@ function Onboarding() {
     // one the relay refused). A working pairing is never replaced; the page says it ignored the link instead. While
     // it's still connecting (or the relay is starting), wait for a status that tells.
     if (fragmentCode && state.status !== "offline" && state.status !== "connecting") {
-      if (state.status === "unpaired" || state.status === "untrusted") relay.send({ type: "pairing.link", code: fragmentCode })
+      if (state.status === "unpaired" || state.status === "untrusted")
+        relay.send({
+          type: "pairing.link",
+          code: fragmentCode,
+          ...(fragmentPort !== undefined ? { port: fragmentPort } : {}),
+        })
       else setLinkNote("Already paired with the relay; the pairing link from install was ignored.")
       fragmentCode = undefined
     }
@@ -78,30 +90,31 @@ function Onboarding() {
   })
 
   /**
-   * Asks this computer's relay port whether a browse relay answers (its /version is open), while the extension has
-   * no token or code to connect with. One probe at a time, and again while the page stays in that state.
+   * Asks the port the worker is using whether a browse relay answers (its /version is open), while the extension has
+   * no token or code to connect with. One probe at a time, and again while the page stays in that state. When the
+   * worker finds the relay on another port (a fallback relay), the probe follows it right away.
    */
   let probing = false
+  let probedPort: number | undefined
   let probeTimer: ReturnType<typeof setTimeout> | undefined
   async function probeRelay() {
-    if (probing || probeTimer !== undefined) return
+    if (probing) return
+    const port = Number(/:(\d+)$/.exec(relay.state()?.relay.address ?? "")?.[1]) || undefined
+    if (port !== probedPort) {
+      clearTimeout(probeTimer)
+      probeTimer = undefined
+    } else if (probeTimer !== undefined) return
     probing = true
-    const port = /:(\d+)$/.exec(relay.state()?.relay.address ?? "")?.[1]
-    let result: Exclude<RelayProbe, "unknown"> = "absent"
-    if (port) {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/version`, {
-          headers: { "x-browse-install": "probe" },
-          cache: "no-store",
-          signal: AbortSignal.timeout(2_000),
-        })
-        result = relayProbeResult(response.status, await response.json().catch(() => undefined))
-      } catch {
-        result = "absent"
-      }
-    }
+    probedPort = port
+    const result = port === undefined ? "absent" : await probeRelayPort(port)
+    // A relay on a fallback port isn't pre-filled in the form (it may not be this browser's), but it still tells the
+    // step apart: "pair with it" rather than "install browse".
+    const elsewhere = result === "absent"
+      ? (await Promise.all(relayPorts.filter((candidate) => candidate !== port).map((candidate) => probeRelayPort(candidate))))
+        .find((answer) => answer !== "absent")
+      : undefined
     probing = false
-    setProbe(result)
+    setProbe(result === "absent" ? elsewhere ?? "absent" : result)
     probeTimer = setTimeout(() => {
       probeTimer = undefined
       if (shouldProbe(relay.state())) void probeRelay()
@@ -146,7 +159,7 @@ function Onboarding() {
           step={step()}
           command={
             how === "agent" ? (
-              <Command text={AGENT_PROMPT} label="Copy prompt" />
+              <Prompt text={AGENT_PROMPT} />
             ) : (
               <Command
                 text={method().command}
@@ -186,6 +199,16 @@ function Onboarding() {
             </Show>
           </p>
         </header>
+
+        <Show when={connected() ? cliUpdateNotice(relay.state()?.autoUpdate) : undefined}>
+          {(notice) => (
+            <div class="guide-notice">
+              <Note tone="warn">
+                <Rich text={cliUpdateText(notice())} />
+              </Note>
+            </div>
+          )}
+        </Show>
 
         <Show
           when={remote()}
@@ -272,8 +295,7 @@ function Onboarding() {
             <Button variant="neutral" size="large" onClick={() => location.assign(settingsUrl())}>
               Open settings
             </Button>
-            <span class="sep" aria-hidden="true" />
-            <span class="muted">You're set. When an agent needs you for a login, the page shows a card.</span>
+            <span class="muted">You're set. If an agent needs you to sign in, it stops and shows a Your turn card on that tab.</span>
           </footer>
         </Show>
       </section>
@@ -333,16 +355,33 @@ function Command(props: { text: string; label: string; picker?: JSX.Element }) {
   )
 }
 
+/** A prompt to paste into an agent, on as many lines as it takes, with a copy button in its corner. */
+function Prompt(props: { text: string }) {
+  const [copied, flash] = createFlash("copy", "check")
+  return (
+    <div class="prompt">
+      <pre>{props.text}</pre>
+      <IconButton
+        variant="ghost-muted"
+        size="small"
+        aria-label="Copy prompt"
+        icon={<Icon name={copied() === "check" ? "check" : "copy"} size="small" />}
+        onClick={() => void navigator.clipboard.writeText(props.text).then(flash)}
+      />
+    </div>
+  )
+}
+
 /** The install method picker that sits on the left of a command box. */
 function MethodMenu(props: { methods: InstallMethod[]; value: InstallMethod; onChange: (method: InstallMethod) => void }) {
   return (
     <Menu placement="bottom-start" gutter={4}>
       <Menu.Trigger class="cmd-menu" aria-label="Install method">
         {props.value.label}
-        <Icon name="chevron-down" size="small" />
+        <Icon name="outline-chevron-down" />
       </Menu.Trigger>
       <Menu.Portal>
-        <Menu.Content>
+        <Menu.Content class="onboarding-command-menu">
           <Menu.RadioGroup
             value={props.value.id}
             onChange={(id) => {
@@ -350,7 +389,21 @@ function MethodMenu(props: { methods: InstallMethod[]; value: InstallMethod; onC
               if (picked) props.onChange(picked)
             }}
           >
-            <For each={props.methods}>{(method) => <Menu.RadioItem value={method.id} closeOnSelect>{method.label}</Menu.RadioItem>}</For>
+            <For each={props.methods}>
+              {(method) => (
+                <Menu.RadioItem
+                  value={method.id}
+                  closeOnSelect
+                  shortcut={
+                    <code class="onboarding-command-hint">
+                      {method.command.length > 30 ? method.command.slice(0, 28) + "…" : method.command}
+                    </code>
+                  }
+                >
+                  {method.label}
+                </Menu.RadioItem>
+              )}
+            </For>
           </Menu.RadioGroup>
         </Menu.Content>
       </Menu.Portal>
@@ -454,7 +507,7 @@ function AgentStep(props: {
             This extension is newer than the browse CLI on this computer. Run this, then restart your agent. (With automatic
             updates on, the CLI catches up by itself within a day.)
           </Note>
-          <Command text={installCommand} label="Copy command" />
+          <Command text={props.relay.state()?.autoUpdate ? cliUpdateCommand(props.relay.state()!.autoUpdate!) : installCommand} label="Copy command" />
         </Match>
         <Match when={kind() === "update-extension"}>
           <Show
@@ -525,6 +578,7 @@ function CodeForm(props: { relay: Relay; label: string; onPaired: () => void }) 
         if (!code().trim()) return
         setPending(true)
         setNote(undefined)
+        // connectTo treats the shown port submitted unchanged as automatic, not as a typed hint.
         props.relay.send({ type: "relay.connect", address: props.relay.state()?.relay.address ?? "", code: code() })
       }}
     >
@@ -532,8 +586,17 @@ function CodeForm(props: { relay: Relay; label: string; onPaired: () => void }) 
         <Rich text={props.label} />
       </p>
       <div class="inline-form">
-        <TextInput value={code()} onInput={(event) => setCode(event.currentTarget.value)} placeholder="XXXX-XXXX" aria-label="Pairing code" autocomplete="off" spellcheck={false} />
-        <Button type="submit" variant="contrast" disabled={pending()}>
+        <TextInput
+          appearance="large"
+          surface="layer-1"
+          value={code()}
+          onInput={(event) => setCode(event.currentTarget.value)}
+          placeholder="XXXX-XXXX"
+          aria-label="Pairing code"
+          autocomplete="off"
+          spellcheck={false}
+        />
+        <Button type="submit" variant="contrast" size="large" disabled={pending()}>
           {pending() ? "Pairing…" : "Pair"}
         </Button>
       </div>

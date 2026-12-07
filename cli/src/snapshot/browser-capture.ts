@@ -101,7 +101,10 @@ const captureSnapshotInBrowser = (
       if (headerRow) {
         const headers = headerRow.headers
         if (headers.length === values.length && headers.every(Boolean)) {
-          return values.map((value, index) => `${headers[index]}: ${value}`).join(" | ")
+          // The header row prints as its own line above, so a data row carries only its values. When it won't print
+          // (hidden, or outside a `within` root), each value keeps its column name.
+          const headerShown = isVisible(headerRow.row) && Boolean(root?.contains(headerRow.row))
+          return headerShown ? values.join(" | ") : values.map((value, index) => `${headers[index]}: ${value}`).join(" | ")
         }
       }
       if (headerCells.length === cells.length) return values.join(" | ")
@@ -147,7 +150,9 @@ const captureSnapshotInBrowser = (
           return items.length > 0 && !items.some((item) => item.getAttribute("role") === "option" && item.querySelector?.("a[href], button"))
         }
         const portalMenus = Array.from(document.querySelectorAll("[role='listbox'], [role='menu']")).filter(isOpenListboxOrMenu)
-        const mains = Array.from(document.querySelectorAll("main")).filter(isVisible)
+        // A main the page switched off (inert or aria-hidden, e.g. behind a full-screen game or app) isn't what the
+        // user is looking at, so it doesn't scope the snapshot.
+        const mains = Array.from(document.querySelectorAll("main")).filter((main) => isVisible(main) && !main.closest?.("[inert], [aria-hidden='true']"))
         if (dialogs.length > 0 || (mains.length === 1 && portalMenus.some((menu) => !mains[0]!.contains?.(menu)))) {
           return fallbackRoot
         }
@@ -439,6 +444,7 @@ const captureSnapshotInBrowser = (
     "combobox", "searchbox", "textbox",
     "slider", "spinbutton", "treeitem",
   ])
+  const controlSelector = ["a[href]", "[contenteditable]", ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", ")
   const extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"])
   const extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"])
   const isStructuralElement = (element: Element): boolean => {
@@ -463,6 +469,7 @@ const captureSnapshotInBrowser = (
     const role = element.getAttribute("role")
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role))
   }
+  const isLinkElement = (element: Element): boolean => roleFor(element) === "link"
   const structuralKeys = new WeakMap<Element, string>()
   let nextStructuralKey = 1
   const structuralKey = (element: Element): string => {
@@ -627,14 +634,18 @@ const captureSnapshotInBrowser = (
   type PendingEntry = BrowserEntry & { readonly interactiveElement?: Element; readonly frameElement?: Element }
   const entries: PendingEntry[] = []
   let truncated = false
-  const add = (entry: PendingEntry): void => {
-    if (entry.depth > settings.depth) return
+  const add = (entry: PendingEntry): boolean => {
+    if (entry.depth > settings.depth) return false
     if (entries.length >= settings.maxCandidates) {
       truncated = true
-      return
+      return false
     }
     entries.push(entry)
+    return true
   }
+  // Elements whose line carries their own text, and the names printed, so the text note counts only what no line shows.
+  const coveringElements = new Set<Element>()
+  const shownNames = new Set<string>()
   const headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]"
   const headerRoots = autoScopedMain && typeof document.querySelectorAll === "function"
     ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h))
@@ -647,6 +658,82 @@ const captureSnapshotInBrowser = (
   const collapsedNavigation = new Set<Element>()
   const nonCollapsibleNavigation = new WeakSet<Element>()
   let reservedLists = 0
+  const scopeNote = (() => {
+    // A frame document's notes are discarded, and `within: "body"` would not mean that frame anyway.
+    if (!autoScopedMain || window.top !== window) return undefined
+    const scope = (document.body ?? document.documentElement) as Element | null
+    if (!scope) return undefined
+    const landmarkSelector = "nav, [role='navigation'], aside, [role='complementary'], [role='search'], [role='region'], form, [role='form'], footer, [role='contentinfo'], search, header, [role='banner']"
+    const maxScopeControls = 200
+    const headerLandmarks = new Set<Element>()
+    for (const candidate of headerCandidateSet) {
+      for (let node = parentElementOrHost(candidate); node; node = parentElementOrHost(node)) {
+        if (node === root || node.contains?.(root)) break
+        if (node.matches(landmarkSelector)) headerLandmarks.add(node)
+      }
+    }
+    const landmarks = new Set<Element>()
+    let controls = 0
+    let frames = 0
+    let capped = false
+    const skipsToMain = (element: Element): boolean => {
+      if (element.localName !== "a") return false
+      const href = element.getAttribute("href") ?? ""
+      if (!href.startsWith("#") || href.length === 1) return false
+      let id = href.slice(1)
+      try {
+        id = decodeURIComponent(id)
+      } catch {
+        return false
+      }
+      const target = document.getElementById(id)
+      return target !== null && (target === root || root.contains?.(target) || target.contains?.(root))
+    }
+    const countControl = (element: Element): boolean => {
+      if (headerCandidateSet.has(element) || skipsToMain(element) || element.contains?.(root) || !isVisible(element)) return true
+      if (controls >= maxScopeControls) {
+        capped = true
+        return false
+      }
+      controls++
+      for (let node = parentElementOrHost(element); node; node = parentElementOrHost(node)) {
+        if (node === root) break
+        // A landmark that wraps main is the page, not something outside it.
+        if (node.contains?.(root)) break
+        if (!node.matches(landmarkSelector)) continue
+        if (headerLandmarks.has(node)) break
+        // A form is a landmark only when it has a name; unnamed forms are just boxes.
+        if ((node.localName === "form" || node.getAttribute("role") === "form") && !labelledName(node)) continue
+        if (!isVisible(node)) continue
+        landmarks.add(node)
+        break
+      }
+      return true
+    }
+    const walk = (node: Element | ShadowRoot | Document): boolean => {
+      for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+        if (child === root) continue
+        if (child.localName === "iframe" && isVisible(child)) frames++
+        if (child.matches(controlSelector) && !countControl(child)) return false
+        if (child.shadowRoot && !walk(child.shadowRoot)) return false
+        if (child.firstElementChild && !walk(child)) return false
+      }
+      return true
+    }
+    if (scope.shadowRoot) walk(scope.shadowRoot)
+    if (!capped) walk(scope)
+    if (controls === 0 && frames === 0) return undefined
+    const count = capped ? `${controls}+` : String(controls)
+    const landmarkCount = capped ? `${landmarks.size}+` : String(landmarks.size)
+    const parts = [
+      ...(landmarks.size > 0 ? [`${landmarkCount} ${landmarks.size === 1 ? "landmark" : "landmarks"}`] : []),
+      // An iframe outside main can be the whole app (a game or editor over the page), so it's always named.
+      ...(frames > 0 ? [`${frames} ${frames === 1 ? "iframe" : "iframes"}`] : []),
+      ...(controls > 0 ? [`${count} ${controls === 1 && !capped ? "control" : "controls"}`] : []),
+    ]
+    const omitted = landmarks.size + frames + controls
+    return `scoped to <main>; ${parts.join(" and ")} outside it ${omitted === 1 && !capped ? "is" : "are"} not shown (within: "body" to include them)`
+  })()
 
   function* iterateCandidates(scope: Element): Generator<Element> {
     for (const headerEl of headerCandidateSet) yield headerEl
@@ -668,23 +755,46 @@ const captureSnapshotInBrowser = (
       truncated = true
       break
     }
-    if (settings.compact && !headerCandidateSet.has(element)) {
+    if (settings.compact && settings.expandNavigation !== true && !settings.interactive && !headerCandidateSet.has(element)) {
       const navigation = closestDeep(element, "nav, [role='navigation'], aside, [role='complementary'], [data-slot='sidebar'], [data-sidebar='sidebar']")
       if (navigation && collapsedNavigation.has(navigation)) {
         continue
       }
       if (navigation && navigation !== root && !navigation.contains?.(root) && !nonCollapsibleNavigation.has(navigation)) {
-        const isCollapsibleNav = isVisible(navigation) && (
-          navigation.matches("nav, [role='navigation']") ||
-          (querySelectorAllDeep(navigation, "a[href]").length >= 8 && !navigation.querySelector?.("h1, main, [role='main'], input, textarea, select"))
-        )
-        if (isCollapsibleNav) {
-          collapsedNavigation.add(navigation)
-          const count = querySelectorAllDeep(navigation, "a[href], button").length
-          add({ depth: headingDepth(navigation), role: "navigation", name: truncate(labelledName(navigation), 100) || "Navigation", details: `${count} controls`, priority: 0 })
-          continue
+        if (!isVisible(navigation)) {
+          // isVisible doesn't inherit, so an invisible landmark can still have visible positioned children:
+          // skip the summary but let the current element go through normal processing.
+          nonCollapsibleNavigation.add(navigation)
+        } else {
+          // Only visible controls decide: a display:none mobile menu button does not keep the whole nav open.
+          const controls = querySelectorAllDeep(navigation, controlSelector).filter(isVisible)
+          // Only a pure link list is a landmark worth summarising. A nav of buttons (a conversation list, a
+          // toolbar) is content: collapsing it would hide every control, and the summary carries no ref.
+          const isLinkList = controls.length > 0 && controls.every(isLinkElement)
+          const isCollapsibleNav = isLinkList && (
+            navigation.matches("nav, [role='navigation']") ||
+            (controls.length >= 8 && !navigation.querySelector?.("h1, main, [role='main'], input, textarea, select"))
+          )
+          if (isCollapsibleNav) {
+            collapsedNavigation.add(navigation)
+            // Keep the heading-based depth its expanded children would have, plus any structural parents.
+            const parentKeys = structuralParentKeys(navigation)
+            const baseDepth = headingDepth(navigation)
+            const count = controls.length
+            coveringElements.add(navigation)
+            add({
+              depth: baseDepth + parentKeys.length,
+              baseDepth,
+              ...(parentKeys.length > 0 ? { parentKeys } : {}),
+              role: "navigation",
+              name: truncate(labelledName(navigation), 100) || "Navigation",
+              details: `${count} ${count === 1 ? "link" : "links"}, collapsed`,
+              priority: 0,
+            })
+            continue
+          }
+          nonCollapsibleNavigation.add(navigation)
         }
-        nonCollapsibleNavigation.add(navigation)
       }
     }
     if (!isVisible(element)) continue
@@ -757,6 +867,8 @@ const captureSnapshotInBrowser = (
       : ""
     const name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120)
     if (!name) continue
+    // A stand-in like "List" or the role itself isn't a name the element has, so it isn't printed as one.
+    const unnamed = !displayName && (!isInteractive || fallbackName === role)
     const details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element)
     const primaryLink = (role === "link" && isPrimaryLink(element)) || headerCandidateSet.has(element)
     const baseDepth = headingDepth(element)
@@ -778,13 +890,14 @@ const captureSnapshotInBrowser = (
       const hit = document.elementFromPoint?.(rect.left + rect.width / 2, rect.top + rect.height / 2)
       return hit === element ? undefined : label
     })()
-    add({
+    const added = add({
       depth: baseDepth + parentKeys.length,
       baseDepth,
       ...(isStructural ? { key: structuralKey(element) } : {}),
       ...(parentKeys.length > 0 ? { parentKeys } : {}),
       role,
       name,
+      ...(unnamed ? { unnamed: true } : {}),
       ...(element === root ? { root: true } : {}),
       ...(isInteractive && identityName && !labelProxy ? { identityName } : {}),
       ...(labelProxy ? { selectorRole: "label" } : {}),
@@ -804,6 +917,18 @@ const captureSnapshotInBrowser = (
           (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10))),
       }),
     })
+    if (added && displayName) {
+      shownNames.add(displayName)
+      // Lists, tables, groups and dialogs are named by a label, not by the text inside them.
+      if (!isFrame && (!isStructural || role === "listitem" || role === "row")) coveringElements.add(element)
+      // A control's label text is its name.
+      for (const label of Array.from((element as HTMLInputElement).labels ?? [])) coveringElements.add(label)
+      const rootNode = element.getRootNode() as Document | ShadowRoot
+      for (const id of (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean)) {
+        const label = rootNode.getElementById?.(id) ?? document.getElementById(id)
+        if (label) coveringElements.add(label)
+      }
+    }
   }
   const selected: BrowserEntry[] = entries
     .map((entry, index) => ({ entry, index }))
@@ -827,11 +952,64 @@ const captureSnapshotInBrowser = (
       (!selected.some((entry) => Boolean(entry.selector)) && typeof performance !== "undefined" && performance.now() < 2_500)
     ),
   )
+  // Text in plain divs and spans gets no line. Say how much visible text that leaves out, so a snapshot with no
+  // match for some text isn't read as the page not having it. A truncated or controls-only snapshot already says
+  // it isn't the whole page.
+  const textNote = (() => {
+    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root)) return undefined
+    const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"])
+    const isInline = (element: Element): boolean => {
+      const display = styleOf(element).display
+      return display.startsWith("inline") || display === "contents"
+    }
+    const blocks = new Map<Element, string[]>()
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+      acceptNode(node) {
+        if (node instanceof Element) {
+          if (skippedTags.has(node.localName) || coveringElements.has(node)) return NodeFilter.FILTER_REJECT
+          const style = styleOf(node)
+          if (
+            node.hasAttribute("hidden") ||
+            node.getAttribute("aria-hidden") === "true" ||
+            style.display === "none" ||
+            style.visibility === "hidden" ||
+            style.opacity === "0"
+          ) {
+            return NodeFilter.FILTER_REJECT
+          }
+          return NodeFilter.FILTER_SKIP
+        }
+        return NodeFilter.FILTER_ACCEPT
+      },
+    })
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? ""
+      if (!/[\p{L}\p{N}]/u.test(text)) continue
+      let block = node.parentElement
+      while (block && block !== root && isInline(block)) block = block.parentElement
+      if (!block) continue
+      const parts = blocks.get(block) ?? []
+      parts.push(text)
+      blocks.set(block, parts)
+    }
+    let count = 0
+    for (const [block, parts] of blocks) {
+      const text = normalize(parts.join(" "))
+      if (!text || shownNames.has(text)) continue
+      // Visually hidden text (a 1px clipped screen reader label) isn't on screen.
+      const rect = block.getBoundingClientRect()
+      if (rect.width < 2 || rect.height < 2) continue
+      count++
+    }
+    if (count === 0) return undefined
+    return `${count} visible text ${count === 1 ? "block is" : "blocks are"} not shown: plain text outside headings, paragraphs and controls (read it with eval and innerText, or a screenshot)`
+  })()
+  const notes = [...(rootNote ? [rootNote] : []), ...(scopeNote ? [scopeNote] : []), ...(textNote ? [textNote] : [])]
   return {
     entries: selected,
     truncated: truncated || selected.length < entries.length,
     ...(needsSettle ? { needsSettle: true } : {}),
-    ...(rootNote ? { notes: [rootNote] } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
   }
 }
 

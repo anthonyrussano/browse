@@ -1,26 +1,24 @@
-import { cliCommand } from "../paths.ts"
+import { cliCommand, stateRoot } from "../paths.ts"
 import { defaultPort } from "./helpers.ts"
+import {
+  configuredRelayPort,
+  endpointForPort,
+  isBrowseVersion,
+  processAlive,
+  readRelayState,
+  resolveRelayPort,
+} from "./port.ts"
 import { relayAuthorization } from "./secrets.ts"
 import { NodeHttpClient } from "@effect/platform-node"
 import { Config, Context, Effect, Layer, Option, Schema } from "effect"
 import { HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
 import {
-  type AuthProfileRequest,
   type AuthenticatedJsonRequest,
   AuthenticatedJsonOutcome,
-  AuthProfileSummary,
-  type AuthRefreshRequest,
-  type AuthRunRequest,
-  AuthRunResponse,
   ErrorEnvelope,
   type ExecuteRequest,
   ExecuteResponse,
   ExtensionStatus,
-  FlightRecorderCancelResponse,
-  type FlightRecorderSaveRequest,
-  FlightRecorderSaveResponse,
-  type FlightRecorderStartRequest,
-  FlightRecorderStatusResponse,
   NetworkCancelResponse,
   type NetworkSessionRequest,
   type NetworkStartRequest,
@@ -68,7 +66,7 @@ export const portConfig = Config.Int("OPENCODE_BROWSER_PORT").pipe(Config.withDe
  */
 export const extensionOriginsConfig = Config.String("OPENCODE_BROWSER_EXTENSION_ORIGINS").pipe(Config.withDefault(""))
 
-export const endpointForPort = (port: number): string => `http://127.0.0.1:${port}`
+export { endpointForPort } from "./port.ts"
 
 /** How long a read waits before this client has had any answer from the port, and after. See `make`. */
 export const unknownRelayReadSeconds = 5
@@ -133,7 +131,7 @@ export interface Interface {
   readonly extensionStatus: Effect.Effect<ExtensionStatus, RelayClientError>
   readonly targets: Effect.Effect<readonly TargetSummary[], RelayClientError>
   readonly sessions: Effect.Effect<readonly SessionSummary[], RelayClientError>
-  readonly sessionNew: (id?: string | undefined, options?: { readonly readOnly?: boolean; readonly allowedOrigins?: readonly string[]; readonly browser?: string }) => Effect.Effect<SessionSummary, RelayClientError>
+  readonly sessionNew: (id?: string | undefined, options?: { readonly readOnly?: boolean; readonly allowedOrigins?: readonly string[]; readonly keepVisible?: boolean; readonly browser?: string }) => Effect.Effect<SessionSummary, RelayClientError>
   /** Replace a session's allowed origins; an empty list removes the allowlist. */
   readonly sessionAllowlist: (id: string, allowedOrigins: readonly string[]) => Effect.Effect<SessionSummary, RelayClientError>
   readonly sessionEnsure: (id: string, options?: { readonly readOnly?: boolean }) => Effect.Effect<SessionSummary, RelayClientError>
@@ -146,9 +144,6 @@ export interface Interface {
   readonly networkStatus: (request: NetworkSessionRequest) => Effect.Effect<NetworkStatusResponse, RelayClientError>
   readonly networkStop: (request: NetworkStopRequest) => Effect.Effect<NetworkStopResponse, RelayClientError>
   readonly networkCancel: (request: NetworkSessionRequest) => Effect.Effect<NetworkCancelResponse, RelayClientError>
-  readonly authStatus: (request: AuthProfileRequest) => Effect.Effect<AuthProfileSummary, RelayClientError>
-  readonly authRefresh: (request: AuthRefreshRequest) => Effect.Effect<NetworkStopResponse, RelayClientError>
-  readonly authRun: (request: AuthRunRequest) => Effect.Effect<AuthRunResponse, RelayClientError>
   readonly recordingStart: (request: RecordingStartRequest) => Effect.Effect<RecordingStartResponse, RelayClientError>
   readonly recordingStop: (target: RecordingTargetRequest) => Effect.Effect<RecordingStopResponse, RelayClientError>
   readonly recordingStatus: (target: RecordingTargetRequest) => Effect.Effect<RecordingStatusResponse, RelayClientError>
@@ -159,10 +154,6 @@ export interface Interface {
   readonly settingsGet: Effect.Effect<SettingsGetResponse, RelayClientError>
   /** Changes settings; validated strictly by the relay. */
   readonly settingsSet: (changes: Record<string, unknown>) => Effect.Effect<SettingsSetResponse, RelayClientError>
-  readonly flightRecorderStart: (request: FlightRecorderStartRequest) => Effect.Effect<FlightRecorderStatusResponse, RelayClientError>
-  readonly flightRecorderStatus: (target: RecordingTargetRequest) => Effect.Effect<FlightRecorderStatusResponse, RelayClientError>
-  readonly flightRecorderSaveLast: (request: FlightRecorderSaveRequest) => Effect.Effect<FlightRecorderSaveResponse, RelayClientError>
-  readonly flightRecorderCancel: (target: RecordingTargetRequest) => Effect.Effect<FlightRecorderCancelResponse, RelayClientError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("opencode-browser-cli/RelayClient") {}
@@ -175,13 +166,16 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
   /** Sent as OpenCode-Browser-Client-Pid so the relay can end a capture or an implicit session once this process is gone. */
   readonly clientPid?: number
 }) {
-  const port = yield* portConfig.pipe(
+  // Validate OPENCODE_BROWSER_PORT as before; the endpoint itself is resolved on every request so a relay that moved
+  // to a fallback port is found without recreating this client (relay/port.ts).
+  yield* portConfig.pipe(
     Effect.mapError((cause) => new RelayConfigInvalid({
       message: `Invalid OPENCODE_BROWSER_PORT configuration: ${cause.message}`,
       cause,
     })),
   )
-  const endpoint = options?.endpoint ?? endpointForPort(port)
+  const currentEndpoint = (): string => options?.endpoint ?? endpointForPort(resolveRelayPort())
+  const relayPort = configuredRelayPort()
   const httpClient = yield* HttpClient.HttpClient
 
   const readBody = (
@@ -229,13 +223,42 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
       }),
     )
 
-  const transportError = (path: string) => (cause: unknown) =>
-    new RelayUnreachable({
-      message: `browse relay is not reachable at ${endpoint}. Relay-backed CLI commands start it automatically; use \`${cliCommand("serve")}\` only for foreground debugging.`,
+  /**
+   * The socket failure's code (ECONNRESET, EPIPE, ...) from the Effect error's cause chain, so a transport failure can
+   * name what happened instead of reading only like a relay that isn't there.
+   */
+  const transportCauseCode = (cause: unknown): string | undefined => {
+    const seen = new Set<unknown>()
+    let current = cause
+    while (typeof current === "object" && current !== null && !seen.has(current)) {
+      seen.add(current)
+      const failure = current as { readonly code?: unknown; readonly cause?: unknown }
+      if (typeof failure.code === "string") return failure.code
+      current = failure.cause
+    }
+    return undefined
+  }
+
+  const transportError = (path: string, at?: string) => (cause: unknown) => {
+    const endpoint = at ?? currentEndpoint()
+    const code = transportCauseCode(cause)
+    const unreachable = `browse relay is not reachable at ${endpoint}. Relay-backed CLI commands start it automatically; use \`${cliCommand("serve")}\` only for foreground debugging.`
+    return new RelayUnreachable({
+      // A refusal is the ordinary "no relay yet" answer and keeps its message; any other transport failure names its
+      // code, so a reset is distinguishable from a relay that isn't running.
+      message: code === undefined || code === "ECONNREFUSED" ? unreachable : `${unreachable} (${code})`,
       endpoint,
       path,
       cause,
     })
+  }
+
+  const isRelayClientError = (error: unknown): error is RelayClientError =>
+    error instanceof RelayUnreachable ||
+    error instanceof RelayRejected ||
+    error instanceof RelayDecodeFailed ||
+    error instanceof RelayEncodeFailed ||
+    error instanceof RelayTimedOut
 
   // The relay rejects requests without this install's token (relay-secrets.ts). Read once it exists; a relay
   // started by this client creates it, so a failed read is retried on the next request.
@@ -254,42 +277,177 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
   // for its turn. Until this client has had any answer on the port, a stalled read means a frozen relay or another
   // program, and fails fast. Once the relay has answered, a stalled read is most likely a busy relay, so it waits longer.
   let relayAnswered = false
-  const execute = (request: HttpClientRequest.HttpClientRequest) =>
-    httpClient.execute(authorize(request)).pipe(Effect.tap(() => Effect.sync(() => { relayAnswered = true })))
+  // The open version probe never carries the relay token (or this client's pid): another program holding the port
+  // must not receive either. See `version` and the fallback probe in relay/port.ts.
+  const executeUnauthorized = (path: string, request: HttpClientRequest.HttpClientRequest, at?: string) =>
+    httpClient.execute(request).pipe(
+      Effect.mapError(transportError(path, at)),
+      Effect.tap(() => Effect.sync(() => { relayAnswered = true })),
+    )
 
-  const getJson = <A>(path: string, schema: Schema.ConstraintDecoder<A>): Effect.Effect<A, RelayClientError> =>
+  type VerifiedEndpoint = {
+    readonly endpoint: string
+    readonly instanceId: string
+    /** relay.json's instance when this proof was made, so a file that later disappears forces another probe. */
+    readonly recorded: string | undefined
+  }
+  let verified: VerifiedEndpoint | undefined
+
+  const notBrowse = (endpoint: string, cause: unknown) =>
+    new RelayDecodeFailed({
+      message: `Relay port ${new URL(endpoint).port} is in use by another program (not a browse /version response).`,
+      path: "/version",
+      cause,
+    })
+
+  /**
+   * relay.json for the configured port when its process is alive. One read per verification: a live file naming
+   * another port, or another instance, means the endpoint under test is not this install's relay.
+   */
+  const liveRelayState = () => {
+    try {
+      const state = readRelayState(stateRoot(), relayPort)
+      return state && state.configuredPort === relayPort && processAlive(state.pid) ? state : undefined
+    } catch {
+      return undefined
+    }
+  }
+  const sameLiveState = (left: ReturnType<typeof liveRelayState>, right: ReturnType<typeof liveRelayState>) =>
+    left === undefined ? right === undefined : right !== undefined && left.port === right.port && left.instanceId === right.instanceId
+
+  // Bearer tokens only go to a port whose open /version proved it is this install's browse relay. Verified once per
+  // resolved endpoint (and instance), never for an endpoint that changed underneath this client.
+  const verifyEndpoint = (
+    endpoint: string,
+    state: ReturnType<typeof liveRelayState> = liveRelayState(),
+  ): Effect.Effect<VerifiedEndpoint, RelayClientError> =>
     Effect.suspend(() => {
       const seconds = relayAnswered ? busyRelayReadSeconds : unknownRelayReadSeconds
-      return execute(HttpClientRequest.get(new URL(path, endpoint))).pipe(
-        Effect.mapError(transportError(path)),
-        Effect.flatMap((response) => handleResponse(response, path, schema)),
+      return executeUnauthorized("/version", HttpClientRequest.get(new URL("/version", endpoint)), endpoint).pipe(
+        Effect.flatMap((response) => readBody(response, "/version").pipe(
+          // A draining relay can cut this body as it stops; with its relay.json gone, this is that relay leaving.
+          Effect.mapError((error) => state !== undefined && liveRelayState() === undefined ? transportError("/version", endpoint)(error) : error),
+          Effect.map((body) => ({ response, body })),
+        )),
+        Effect.flatMap(({ response, body }): Effect.Effect<VerifiedEndpoint, RelayClientError> => {
+          const reply = typeof body === "object" && body !== null ? body as Record<string, unknown> : undefined
+          // A relay that is still starting answers 503 like handleResponse does, not as another program.
+          if (response.status === 503 && reply?.code === "relay-starting") {
+            const envelope = decodeErrorEnvelope(body)
+            return Effect.fail(new RelayRejected({
+              message: Option.isSome(envelope) ? envelope.value.error : "Relay responded with HTTP 503 for /version",
+              status: 503,
+              path: "/version",
+              code: "relay-starting",
+            }))
+          }
+          if (response.status !== 200 || !isBrowseVersion(reply)) return Effect.fail(notBrowse(endpoint, body))
+          // A live relay.json for this install is authoritative: the verified port and instance must be exactly its.
+          const after = liveRelayState()
+          if (state !== undefined && after === undefined) return Effect.fail(transportError("/version", endpoint)(body))
+          if (state !== undefined && !sameLiveState(state, after)) return Effect.fail(notBrowse(endpoint, body))
+          if (after !== undefined && (after.port !== Number(new URL(endpoint).port) || after.instanceId !== reply.instanceId))
+            return Effect.fail(notBrowse(endpoint, body))
+          return Effect.succeed({ endpoint, instanceId: reply.instanceId, recorded: after?.instanceId })
+        }),
+        Effect.timeoutOrElse({
+          duration: `${seconds} seconds`,
+          orElse: () => Effect.fail(new RelayTimedOut({
+            message: `The relay on port ${new URL(endpoint).port} isn't answering (/version timed out after ${seconds}s).`, path: "/version",
+          })),
+        }),
+      )
+    })
+
+  const ensureVerified = (endpoint: string): Effect.Effect<void, RelayClientError> => {
+    const state = liveRelayState()
+    const port = Number(new URL(endpoint).port)
+    // A proof is reused only for the same live relay.json state: a live file for this port and instance, or no live
+    // file at proof time and still none. Anything else re-probes (and then fails if the file names another relay).
+    if (
+      verified?.endpoint === endpoint &&
+      ((state !== undefined && state.port === port && state.instanceId === verified.instanceId) ||
+        (state === undefined && verified.recorded === undefined))
+    ) return Effect.void
+    return verifyEndpoint(endpoint, state).pipe(Effect.tap((value) => Effect.sync(() => { verified = value })), Effect.asVoid)
+  }
+
+  /**
+   * A request that carries the relay token, after the very endpoint in its URL proved itself. The endpoint is never
+   * resolved again here: a relay.json change between building the request and sending it must not move the token (or
+   * the proof) to another port. A transport failure drops the proof.
+   */
+  const executeAuthorized = (endpoint: string, path: string, request: HttpClientRequest.HttpClientRequest) =>
+    Effect.suspend(() => {
+      // The request's own origin is the only place this token may go.
+      const target = new URL(request.url).origin
+      if (target !== new URL(endpoint).origin) {
+        return Effect.fail(new RelayDecodeFailed({
+          message: `Refusing to send the relay request for ${path} to ${target}: it was built for ${endpoint}.`,
+          path,
+          cause: request.url,
+        }))
+      }
+      return ensureVerified(target).pipe(
+        Effect.flatMap(() => httpClient.execute(authorize(request))),
+        Effect.mapError((error) => isRelayClientError(error) ? error : transportError(path)(error)),
+        Effect.tap(() => Effect.sync(() => { relayAnswered = true })),
+        Effect.tapError((error) => Effect.sync(() => {
+          if (error instanceof RelayUnreachable && verified?.endpoint === target) verified = undefined
+        })),
+      )
+    })
+
+  const requestJson = <A>(
+    path: string,
+    schema: Schema.ConstraintDecoder<A>,
+  ): Effect.Effect<{ readonly value: A; readonly endpoint: string }, RelayClientError> =>
+    Effect.suspend(() => {
+      const endpoint = currentEndpoint()
+      const seconds = relayAnswered ? busyRelayReadSeconds : unknownRelayReadSeconds
+      const request = HttpClientRequest.get(new URL(path, endpoint))
+      const send = path === "/version" ? executeUnauthorized(path, request) : executeAuthorized(endpoint, path, request)
+      return send.pipe(
+        Effect.flatMap((response) => handleResponse(response, path, schema).pipe(
+          Effect.map((value) => ({ value, endpoint })),
+        )),
         Effect.timeoutOrElse({ duration: `${seconds} seconds`, orElse: () => Effect.fail(new RelayTimedOut({
           message: `The relay on port ${new URL(endpoint).port} isn't answering (${path} timed out after ${seconds}s).`, path,
         })) }),
       )
     })
 
+  const getJson = <A>(path: string, schema: Schema.ConstraintDecoder<A>): Effect.Effect<A, RelayClientError> =>
+    requestJson(path, schema).pipe(Effect.map(({ value }) => value))
+
   // Writes can legitimately wait for a human handoff or a command with no deadline. Probe the relay while waiting,
   // rather than shortening those operations or retrying a write whose outcome we don't know.
-  const checkWhileWaiting = Effect.sleep(30_000).pipe(Effect.andThen(getJson("/version", RelayVersion)), Effect.forever)
+  const checkWhileWaiting = Effect.sleep(30_000).pipe(
+    Effect.andThen(requestJson("/version", RelayVersion)),
+    // A listener that isn't browse no longer proves the relay is alive: fail like any other foreign endpoint.
+    Effect.flatMap(({ value, endpoint }) => isBrowseVersion(value) ? Effect.succeed(value) : Effect.fail(notBrowse(endpoint, value))),
+    Effect.forever,
+  )
 
   const postJson = <A>(
     path: string,
     body: Record<string, unknown>,
     schema: Schema.ConstraintDecoder<A>,
-  ): Effect.Effect<A, RelayClientError> => HttpClientRequest.post(new URL(path, endpoint)).pipe(
-    HttpClientRequest.bodyJson(body),
-    Effect.mapError((cause) => new RelayEncodeFailed({
-      message: `Could not encode relay request for ${path}`,
-      path,
-      cause,
-    })),
-    Effect.flatMap((request) => execute(request).pipe(
-      Effect.mapError(transportError(path)),
-      Effect.flatMap((response) => handleResponse(response, path, schema)),
-      Effect.raceFirst(checkWhileWaiting),
-    )),
-  )
+  ): Effect.Effect<A, RelayClientError> => Effect.suspend(() => {
+    const endpoint = currentEndpoint()
+    return HttpClientRequest.post(new URL(path, endpoint)).pipe(
+      HttpClientRequest.bodyJson(body),
+      Effect.mapError((cause) => new RelayEncodeFailed({
+        message: `Could not encode relay request for ${path}`,
+        path,
+        cause,
+      })),
+      Effect.flatMap((request) => executeAuthorized(endpoint, path, request).pipe(
+        Effect.flatMap((response) => handleResponse(response, path, schema)),
+        Effect.raceFirst(checkWhileWaiting),
+      )),
+    )
+  })
 
   const recordingTargetBody = (target: { readonly sessionId?: string | undefined; readonly tabId?: number | undefined }): Record<string, unknown> => ({
     ...(target.sessionId ? { sessionId: target.sessionId } : {}),
@@ -309,11 +467,45 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
   }
 
   return Service.of({
-    endpoint,
-    version: getJson("/version", RelayVersion).pipe(Effect.mapError((error) =>
-      error instanceof RelayDecodeFailed || (error instanceof RelayRejected && !error.code && error.status === 404)
-        ? new RelayDecodeFailed({ message: `Relay port ${new URL(endpoint).port} is in use by another program (not a browse /version response).`, path: "/version", cause: error })
-        : error)),
+    get endpoint() {
+      return currentEndpoint()
+    },
+    version: Effect.suspend(() => {
+      const state = liveRelayState()
+      const probed = currentEndpoint()
+      // Map transport/decode/404 failures only: a parsed body without browse's /version shape, or with a mismatched
+      // instance below, is another program, whatever relay.json did.
+      const probe = requestJson("/version", RelayVersion).pipe(
+        Effect.mapError((error) => {
+          if (!(error instanceof RelayDecodeFailed || (error instanceof RelayRejected && !error.code && error.status === 404))) return error
+          // A draining relay can cut this response as it stops; if its relay.json went with it, this is that relay
+          // leaving, not another program holding the port.
+          return state !== undefined && liveRelayState() === undefined
+            ? transportError("/version", probed)(error)
+            : notBrowse(probed, error)
+        }),
+      )
+      return probe.pipe(
+        // Another program's server on the port (Playwriter 0.12.0 answers version, pid and activeExecutes, sometimes an
+        // instanceId) lacks browse's buildId, startedAt and shutdownProtocol: not a browse relay, and never to be
+        // mistaken for one.
+        Effect.flatMap(({ value: version, endpoint }): Effect.Effect<RelayVersion, RelayClientError> => {
+          if (!isBrowseVersion(version)) return Effect.fail(notBrowse(endpoint, version))
+          const instanceId = version.instanceId
+          const after = liveRelayState()
+          if (state !== undefined && after === undefined) return Effect.fail(transportError("/version", endpoint)(version))
+          if (state !== undefined && !sameLiveState(state, after)) return Effect.fail(notBrowse(endpoint, version))
+          if (after !== undefined && (after.port !== Number(new URL(endpoint).port) || after.instanceId !== instanceId))
+            return Effect.fail(notBrowse(endpoint, version))
+          // The open /version just proved this endpoint, so an authorized request may use it without probing again.
+          // relay.json's instance is stored with the proof, so its later disappearance forces a new probe.
+          return Effect.sync(() => {
+            verified = { endpoint, instanceId, recorded: after?.instanceId }
+            return version
+          })
+        }),
+      )
+    }),
     shutdown: (request) => postJson("/shutdown", { ...request }, RelayShutdownResponse),
     extensionStatus: getJson("/extension/status", ExtensionStatus),
     targets: getJson("/json/list", TargetSummaries),
@@ -323,6 +515,7 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
         ...(id ? { id } : {}),
         ...(options?.readOnly ? { readOnly: true } : {}),
         ...(options?.allowedOrigins && options.allowedOrigins.length > 0 ? { allowedOrigins: [...options.allowedOrigins] } : {}),
+        ...(options?.keepVisible ? { keepVisible: true } : {}),
         ...(options?.browser ? { browser: options.browser } : {}),
       }, SessionContainer).pipe(Effect.map((container) => container.session)),
     sessionAllowlist: (id, allowedOrigins) =>
@@ -350,9 +543,6 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
     networkStatus: (request) => postJson("/network/status", { ...request }, NetworkStatusResponse),
     networkStop: (request) => postJson("/network/stop", { ...request }, NetworkStopResponse),
     networkCancel: (request) => postJson("/network/cancel", { ...request }, NetworkCancelResponse),
-    authStatus: (request) => postJson("/auth/status", { ...request }, AuthProfileSummary),
-    authRefresh: (request) => postJson("/auth/refresh", { ...request }, NetworkStopResponse),
-    authRun: (request) => postJson("/auth/run", { ...request }, AuthRunResponse),
     recordingStart: ({ sessionId, tabId, ...request }) =>
       postJson("/recording/start", { ...recordingTargetBody({ sessionId, tabId }), ...request }, RecordingStartResponse),
     recordingStop: (target) => postJson("/recording/stop", recordingTargetBody(target), RecordingStopResponse),
@@ -362,30 +552,35 @@ export const make = Effect.fn("RelayClient.make")(function* (options?: {
       postJson("/tabs/cleanup", { ...(idleMinutes === undefined ? {} : { idleMinutes }), ...(sessions ? { sessions } : {}) }, TabsCleanupResponse),
     settingsGet: getJson("/settings", SettingsGetResponse),
     settingsSet: (changes) => postJson("/settings", { set: changes }, SettingsSetResponse),
-    flightRecorderStart: ({ sessionId, tabId, ...request }) =>
-      postJson("/flight-recorder/start", { ...recordingTargetBody({ sessionId, tabId }), ...request }, FlightRecorderStatusResponse),
-    flightRecorderStatus: (target) => getJson(`/flight-recorder/status${recordingTargetQuery(target)}`, FlightRecorderStatusResponse),
-    flightRecorderSaveLast: ({ sessionId, tabId, ...request }) =>
-      postJson("/flight-recorder/save-last", { ...recordingTargetBody({ sessionId, tabId }), ...request }, FlightRecorderSaveResponse),
-    flightRecorderCancel: (target) => postJson("/flight-recorder/cancel", recordingTargetBody(target), FlightRecorderCancelResponse),
   })
 })
 
 const layer: Layer.Layer<Service, RelayConfigInvalid, HttpClient.HttpClient> = Layer.effect(Service, make())
 
+/**
+ * The relay's `node:http` client with one keep-alive agent, shared by the CLI, the MCP server and the opencode library
+ * client. The agent `NodeHttpClient.layerNodeHttp` creates with default options (no keep-alive) sends
+ * `Connection: close`, so the relay closes the socket right after writing each response; on Windows under Bun reading
+ * that response can surface as `read ECONNRESET`. With keep-alive the relay keeps the connection open between
+ * requests. Node and Bun unref idle keep-alive sockets, so a one-shot CLI command still exits when its work is done.
+ */
+export const relayHttpClient: Layer.Layer<HttpClient.HttpClient> = NodeHttpClient.layerNodeHttpNoAgent.pipe(
+  Layer.provide(NodeHttpClient.layerAgentOptions({ keepAlive: true })),
+)
+
 /** RelayClient backed by `node:http` (avoiding undici's 5-minute headersTimeout on long handoffs/commands), for standalone CLI/MCP wiring. */
-export const layerFetch: Layer.Layer<Service, RelayConfigInvalid> = layer.pipe(Layer.provide(NodeHttpClient.layerNodeHttp))
+export const layerFetch: Layer.Layer<Service, RelayConfigInvalid> = layer.pipe(Layer.provide(relayHttpClient))
 
 /**
- * The process the relay watches for this MCP server: the MCP supervisor when it runs one (it outlives
- * the servers it swaps on an update, so the session and its tabs survive), else this process.
+ * The process the relay watches for this MCP server: an older install's supervisor when it started this server
+ * (it outlives the server it swaps on an update, so the session and its tabs survive), else this process.
  */
 function mcpClientPid(): number {
-  const shim = Number(process.env.OPENCODE_BROWSER_CLIENT_PID)
-  return Number.isSafeInteger(shim) && shim > 1 && shim === process.ppid ? shim : process.pid
+  const supervisor = Number(process.env.OPENCODE_BROWSER_CLIENT_PID)
+  return Number.isSafeInteger(supervisor) && supervisor > 1 && supervisor === process.ppid ? supervisor : process.pid
 }
 
 /** layerFetch for the MCP server, which names its process to the relay (see `make`). */
 export const layerFetchMcp: Layer.Layer<Service, RelayConfigInvalid> = Layer.effect(Service, make({ clientPid: mcpClientPid() })).pipe(
-  Layer.provide(NodeHttpClient.layerNodeHttp),
+  Layer.provide(relayHttpClient),
 )

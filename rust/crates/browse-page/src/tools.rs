@@ -1,0 +1,1293 @@
+//! The page tools: typed, composable calls for agents scripting the browser from code.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use async_trait::async_trait;
+use browse_core::{Arg as DriverArg, DragOutcome, TabOptions, Tool, ToolContext, ToolOutput, ToolSpec};
+use serde_json::{Map, Value, json};
+
+use crate::actions::{self, PointerOptions};
+use crate::aftermath::{self, AfterOptions};
+use crate::human::Point;
+use crate::input::{Input, Interrupted};
+use crate::eval;
+use crate::emulate::emulate;
+use crate::schemas::*;
+use crate::upload::upload;
+use crate::webmcp::webmcp;
+use crate::navigation::{self, NavResult, WaitUntil};
+use crate::page::{Arg, DialogPolicy, TabPage, truncate, v};
+use crate::snapshot;
+use crate::state::{self, PageTab};
+use crate::target::{self, ResolveOptions, Spec};
+
+type Future_<'a> = Pin<Box<dyn Future<Output = Result<ToolOutput>> + Send + 'a>>;
+type Handler = fn(ToolContext, Value) -> Future_<'static>;
+
+struct PageTool {
+    name: &'static str,
+    description: &'static str,
+    schema: fn() -> Value,
+    handler: Handler,
+}
+
+/// The tools that act on the page like a person. A read-only tab refuses them before any CDP work: some of them
+/// (`select`, `fill` on selects and date-like inputs, `upload`) would otherwise succeed through Runtime JavaScript,
+/// which read-only tabs allow because snapshots need it.
+const INPUT_TOOLS: &[&str] = &["click", "fill", "type", "press", "select", "hover", "drag", "upload"];
+
+#[async_trait]
+impl Tool for PageTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: self.name.into(), description: self.description.into(), input_schema: (self.schema)(), output_schema: output_schema(self.name) }
+    }
+
+    async fn call(&self, ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+        let args = if args.is_null() { json!({}) } else { args };
+        // Every call is bounded as a whole, so a browser or relay that stops answering can't hold it past its
+        // timeout (each tool's own waits finish well inside this).
+        let limit = overall_limit(self.name, &args);
+        match tokio::time::timeout(limit, async {
+            // Input tools are refused before any CDP work. `read_only` waits for a tab that is still reconnecting
+            // or being restored, so its wait is inside the same timeout as the call.
+            if (INPUT_TOOLS.contains(&self.name) || self.name == "scroll")
+                && let Some(tab) = args.get("tab").and_then(|t| ctx.browser.resolve_tab(t).ok())
+            {
+                ctx.check_input(tab, self.name, self.name == "scroll").await?;
+            }
+            (self.handler)(ctx, args).await
+        })
+        .await
+        {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(error)) => Ok(ToolOutput::error(error.to_string())),
+            Err(_) => Ok(ToolOutput::error(format!(
+                "{} did not finish within {} s: the browser stopped answering (the relay or extension may be restarting). Try again; if it keeps happening, check the tab",
+                self.name,
+                limit.as_secs()
+            ))),
+        }
+    }
+}
+
+pub fn tools() -> Vec<Arc<dyn Tool>> {
+    let list: Vec<PageTool> = vec![
+        PageTool { name: "navigate", description: NAVIGATE, schema: navigate_schema, handler: |c, a| Box::pin(navigate(c, a)) },
+        PageTool { name: "snapshot", description: SNAPSHOT, schema: snapshot_schema, handler: |c, a| Box::pin(snapshot_tool(c, a)) },
+        PageTool { name: "click", description: CLICK, schema: click_schema, handler: |c, a| Box::pin(click(c, a)) },
+        PageTool { name: "fill", description: FILL, schema: fill_schema, handler: |c, a| Box::pin(fill(c, a)) },
+        PageTool { name: "type", description: TYPE, schema: type_schema, handler: |c, a| Box::pin(type_tool(c, a)) },
+        PageTool { name: "press", description: PRESS, schema: press_schema, handler: |c, a| Box::pin(press(c, a)) },
+        PageTool { name: "select", description: SELECT, schema: select_schema, handler: |c, a| Box::pin(select(c, a)) },
+        PageTool { name: "hover", description: HOVER, schema: hover_schema, handler: |c, a| Box::pin(hover(c, a)) },
+        PageTool { name: "drag", description: DRAG, schema: drag_schema, handler: |c, a| Box::pin(drag(c, a)) },
+        PageTool { name: "scroll", description: SCROLL, schema: scroll_schema, handler: |c, a| Box::pin(scroll(c, a)) },
+        PageTool { name: "eval", description: EVAL, schema: eval_schema, handler: |c, a| Box::pin(eval(c, a)) },
+        PageTool { name: "wait_for", description: WAIT_FOR, schema: wait_for_schema, handler: |c, a| Box::pin(wait_for(c, a)) },
+        PageTool { name: "dialog", description: DIALOG, schema: dialog_schema, handler: |c, a| Box::pin(dialog(c, a)) },
+        PageTool { name: "upload", description: UPLOAD, schema: upload_schema, handler: |c, a| Box::pin(upload(c, a)) },
+        PageTool { name: "emulate", description: EMULATE, schema: emulate_schema, handler: |c, a| Box::pin(emulate(c, a)) },
+        PageTool { name: "webmcp", description: WEBMCP, schema: webmcp_schema, handler: |c, a| Box::pin(webmcp(c, a)) },
+    ];
+    list.into_iter().map(|tool| Arc::new(tool) as Arc<dyn Tool>).collect()
+}
+
+// Shared argument handling.
+
+/// The most a whole tool call may take: its own timeout (or default) plus room for the work around it.
+fn overall_limit(name: &str, args: &Value) -> Duration {
+    let default_ms = match name {
+        "navigate" | "eval" | "webmcp" => 30_000,
+        // Large files go to the page in many chunks.
+        "upload" => 120_000,
+        _ => ACTION_TIMEOUT_MS,
+    };
+    let mut ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).max(default_ms.min(10_000));
+    if name == "wait_for" {
+        ms += args.get("ms").and_then(Value::as_u64).unwrap_or(0).min(120_000);
+    }
+    if name == "fill" {
+        // Each field gets the timeout.
+        let fields = args.get("fields").and_then(Value::as_array).map(Vec::len).unwrap_or(1).max(1) as u64;
+        ms = ms.saturating_mul(fields);
+    }
+    Duration::from_millis(ms.min(600_000) + 10_000)
+}
+
+pub(crate) fn timeout_arg(args: &Value, default_ms: u64) -> Duration {
+    Duration::from_millis(args.get("timeout").and_then(Value::as_u64).unwrap_or(default_ms).clamp(0, 300_000))
+}
+
+pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+pub(crate) fn bool_arg(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub(crate) const ACTION_TIMEOUT_MS: u64 = 10_000;
+
+pub(crate) struct Ctx {
+    pub(crate) ctx: ToolContext,
+    /// browse-page's part of the tab's state (refs).
+    pub(crate) tab_state: Arc<PageTab>,
+    pub(crate) page: Arc<TabPage>,
+}
+
+/// The tab a call names (`tab` is required) and its page.
+pub(crate) async fn open(ctx: &ToolContext, args: &Value) -> Result<Ctx> {
+    open_tab(ctx, browse_core::require_tab(args)?).await
+}
+
+/// [open] for an input tool, re-checked once the tab is attached so no JS helper runs on a read-only or handoff tab.
+pub(crate) async fn open_input(ctx: &ToolContext, args: &Value, name: &str) -> Result<Ctx> {
+    let c = open(ctx, args).await?;
+    ctx.check_input(c.page.tab(), name, name == "scroll").await?;
+    Ok(c)
+}
+
+async fn open_tab(ctx: &ToolContext, tab: i64) -> Result<Ctx> {
+    let tab_state = state::tab(ctx, tab).await?;
+    let page = tab_state.page(ctx).await?;
+    Ok(Ctx { ctx: ctx.clone(), tab_state, page })
+}
+
+pub(crate) async fn human_enabled(ctx: &ToolContext, page: &TabPage) -> bool {
+    match crate::human::override_from_env() {
+        Some(value) => value,
+        None => ctx.browser.human_input(page.tab()).await,
+    }
+}
+
+pub(crate) fn json_output(value: Value) -> ToolOutput {
+    ToolOutput::text(serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()))
+}
+
+pub(crate) fn result(base: Map<String, Value>, extra: Map<String, Value>) -> ToolOutput {
+    let mut out = base;
+    out.extend(extra);
+    json_output(Value::Object(out))
+}
+
+pub(crate) fn map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Runs an input action, then reports what it changed. A dialog that opens mid-action ends the action normally.
+pub(crate) async fn run_action<F>(c: &Ctx, options: AfterOptions, action: F) -> Result<ToolOutput>
+where
+    F: for<'a, 'b> FnOnce(&'a Ctx, &'a mut Input<'b>, &'a mut Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>,
+{
+    c.page.ensure_no_dialog()?;
+    let before = aftermath::before(&c.ctx, &c.page).await;
+    let human = human_enabled(&c.ctx, &c.page).await;
+    let mut base = Map::new();
+    let outcome = {
+        let mut input = Input::new(&c.page, human).await;
+        let outcome = action(c, &mut input, &mut base).await;
+        if outcome.as_ref().err().map(|e| e.downcast_ref::<Interrupted>().is_none()).unwrap_or(false) {
+            input.reset().await;
+        }
+        outcome
+    };
+    match outcome {
+        Ok(()) => {}
+        Err(error) if error.downcast_ref::<Interrupted>().is_some() => {}
+        Err(error) => {
+            c.page.release().await;
+            return Err(error);
+        }
+    }
+    let extra = aftermath::after(&c.ctx, &c.page, &before, options).await;
+    c.page.release().await;
+    Ok(result(base, extra))
+}
+
+fn pointer_options(args: &Value, enabled: bool) -> PointerOptions {
+    PointerOptions {
+        timeout: timeout_arg(args, ACTION_TIMEOUT_MS),
+        force: bool_arg(args, "force"),
+        position: args.get("position").and_then(|p| Some(Point { x: p.get("x")?.as_f64()?, y: p.get("y")?.as_f64()? })),
+        hit_test: true,
+        enabled,
+    }
+}
+
+fn modifiers_arg(args: &Value) -> Vec<String> {
+    args.get("modifiers").and_then(Value::as_array).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+pub(crate) fn target_label(spec: &Spec, label: &str) -> Value {
+    if label.is_empty() { json!(spec.label()) } else { json!(format!("{label} ({})", spec.label())) }
+}
+
+// navigate
+
+/// navigate with `tab` goes there in that tab; without, it opens a new agent tab for the URL and says its id.
+async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    if args.get("tab").is_some_and(|tab| !tab.is_null()) {
+        let given = TabOptions::given(&args);
+        if !given.is_empty() {
+            bail!("{} only apply when navigate opens a tab (without tab); this tab keeps the options it was opened with", given.join(", "));
+        }
+        let c = open(&ctx, &args).await?;
+        return navigate_in(&c, &args).await;
+    }
+    let action = str_arg(&args, "action").unwrap_or("goto");
+    if action != "goto" {
+        bail!("navigate {action} needs the tab to act on (`tab`); without tab, navigate opens a new tab at `url`");
+    }
+    let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url (and `tab` to navigate an open tab; without it, it opens a new one)"))?)?;
+    let options = TabOptions::from_args(&args)?;
+    if options.read_only {
+        // A read-only tab refuses navigations, so it opens straight at the URL.
+        let info = ctx.browser.open_tab(Some(&url), &options).await?;
+        let c = open_tab(&ctx, info.tab).await?;
+        let mut out = Map::new();
+        out.insert("tab".into(), json!(info.tab));
+        out.insert("url".into(), json!(c.page.main_url()));
+        let main = c.page.main_frame();
+        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            out.insert("title".into(), info["title"].clone());
+        }
+        c.page.release().await;
+        return Ok(json_output(Value::Object(out)));
+    }
+    let info = ctx.browser.open_tab(None, &options).await?;
+    let opened = async {
+        let c = open_tab(&ctx, info.tab).await?;
+        navigate_in(&c, &args).await
+    }
+    .await;
+    match opened {
+        Ok(output) => Ok(output),
+        Err(error) => {
+            // Nothing to keep: the tab only ever showed about:blank.
+            let _ = ctx.browser.close_tab(info.tab).await;
+            Err(error)
+        }
+    }
+}
+
+async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
+    let action = str_arg(args, "action").unwrap_or(if args.get("url").is_some() { "goto" } else { "" });
+    let wait = WaitUntil::parse(str_arg(args, "waitUntil"))?;
+    let timeout = timeout_arg(args, 30_000);
+    // A beforeunload dialog (or one under an auto policy) is being answered in the background: let it finish.
+    if c.page.dialog().is_some() && c.page.blocking_dialog().is_none() {
+        c.page.wait_until(Duration::from_secs(3), Duration::from_millis(50), |page| page.dialog().is_none()).await;
+    }
+    c.page.ensure_no_dialog()?;
+    let before = aftermath::before(&c.ctx, &c.page).await;
+    let mut out = Map::new();
+    let nav = match action {
+        "goto" => {
+            let url = str_arg(args, "url").ok_or_else(|| anyhow!("navigate needs a url"))?;
+            let url = navigation::normalize_url(url)?;
+            Some(navigation::goto(&c.page, &url, wait, timeout, str_arg(args, "referrer")).await?)
+        }
+        "back" | "forward" => {
+            let nav = navigation::history(&c.page, if action == "back" { -1 } else { 1 }, wait, timeout).await?;
+            if nav.is_none() {
+                out.insert("note".into(), json!(format!("There is no page to go {action} to.")));
+            }
+            nav
+        }
+        "reload" => Some(navigation::reload(&c.page, wait, timeout, bool_arg(args, "ignoreCache")).await?),
+        "" => bail!("navigate needs a url, or action back, forward or reload"),
+        other => bail!("action must be goto, back, forward or reload; got {other:?}"),
+    };
+    match &nav {
+        Some(NavResult { pending: Some(pending), .. }) => {
+            out.insert("pending".into(), json!(pending));
+            out.insert(
+                "warning".into(),
+                json!(format!("The navigation to {pending} did not finish within {} ms; it is still loading, and the tab still shows {}.", timeout.as_millis(), c.page.main_url())),
+            );
+        }
+        Some(NavResult { timed_out: true, .. }) => {
+            out.insert("warning".into(), json!(format!("Timed out after {} ms waiting for {wait}; the page may still be loading.", timeout.as_millis())));
+        }
+        _ => {}
+    }
+    let extra = aftermath::describe(&c.ctx, &c.page, &before, AfterOptions::default()).await;
+    let mut extra = extra;
+    // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
+    if c.page.dialog().is_none() && !extra.contains_key("title") && c.page.pending_navigation().is_none() {
+        let main = c.page.main_frame();
+        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            extra.insert("title".into(), info["title"].clone());
+        }
+    }
+    if let Some(warning) = out.remove("warning") {
+        extra.entry("warning").or_insert(warning);
+    }
+    out.extend(extra);
+    out.insert("tab".into(), json!(c.page.tab()));
+    c.page.release().await;
+    Ok(json_output(Value::Object(out)))
+}
+
+// snapshot
+
+async fn snapshot_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open(&ctx, &args).await?;
+    let options = snapshot::Options::from_args(&args);
+    let output = snapshot::snapshot(&c.page, &c.tab_state, &options).await;
+    c.page.release().await;
+    let text = output?;
+    Ok(ToolOutput::text(if text.is_empty() { "(the page has nothing to show)".to_string() } else { text }))
+}
+
+// click / hover
+
+async fn click(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "click").await?;
+    let spec = Spec::from_args(&args);
+    let point = actions::point_arg(&args);
+    if spec.is_none() && point.is_none() {
+        bail!("click needs a ref, a selector, or x and y");
+    }
+    let button = str_arg(&args, "button").unwrap_or("left").to_string();
+    if !matches!(button.as_str(), "left" | "right" | "middle") {
+        bail!("button must be left, right or middle");
+    }
+    let count = args.get("clickCount").and_then(Value::as_i64).unwrap_or(if bool_arg(&args, "double") { 2 } else { 1 }).clamp(1, 3);
+    let modifiers = modifiers_arg(&args);
+    let options = pointer_options(&args, true);
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            let (label, at) = match (&spec, point) {
+                (Some(spec), _) => {
+                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
+                    (Some(target_label(spec, &resolved.label)), at)
+                }
+                (None, Some(point)) => {
+                    if let Some((width, height)) = input.viewport_size().await
+                        && (point.x < 0.0 || point.y < 0.0 || point.x > width || point.y > height) {
+                            bail!("x/y ({}, {}) is outside the viewport ({width}×{height} CSS pixels); x/y are viewport coordinates. Scroll first, or click a ref", point.x, point.y);
+                        }
+                    (None, point)
+                }
+                (None, None) => unreachable!(),
+            };
+            let held = actions::with_modifiers(input, &modifiers).await?;
+            let clicked = input.click(at, &button, count).await;
+            // A dialog that opened before the press (on mouseenter, say) stopped the click.
+            if let Some(label) = label.filter(|_| input.pressed()) {
+                out.insert("clicked".into(), label);
+            }
+            clicked?;
+            actions::release_modifiers(input, &held).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn hover(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "hover").await?;
+    let spec = Spec::from_args(&args);
+    let point = actions::point_arg(&args);
+    if spec.is_none() && point.is_none() {
+        bail!("hover needs a ref, a selector, or x and y");
+    }
+    let options = pointer_options(&args, false);
+    run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
+        Box::pin(async move {
+            let at = match (&spec, point) {
+                (Some(spec), _) => {
+                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
+                    out.insert("hovered".into(), target_label(spec, &resolved.label));
+                    at
+                }
+                (None, Some(point)) => point,
+                (None, None) => unreachable!(),
+            };
+            input.move_to(at, 1).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+// fill
+
+struct Field {
+    spec: Spec,
+    value: Option<String>,
+    checked: Option<bool>,
+}
+
+fn parse_field(value: &Value) -> Result<Field> {
+    let spec = Spec::from_args(value).ok_or_else(|| anyhow!("each field needs a ref or a selector"))?;
+    let text = match value.get("value") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(_) => bail!("value must be a string"),
+    };
+    let checked = value.get("checked").and_then(Value::as_bool);
+    if text.is_some() == checked.is_some() {
+        bail!("give each field exactly one of value or checked ({})", spec.label());
+    }
+    Ok(Field { spec, value: text, checked })
+}
+
+async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "fill").await?;
+    let fields: Vec<Field> = match args.get("fields").and_then(Value::as_array) {
+        Some(fields) => fields.iter().map(parse_field).collect::<Result<_>>()?,
+        None => vec![parse_field(&args)?],
+    };
+    if fields.is_empty() {
+        bail!("fill needs at least one field");
+    }
+    let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    let force = bool_arg(&args, "force");
+    let submit = bool_arg(&args, "submit");
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            let mut filled: Vec<Value> = Vec::new();
+            for field in &fields {
+                match fill_one(c, input, field, timeout, force).await {
+                    Ok(done) => filled.push(done),
+                    Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
+                        let done: Vec<String> = filled.iter().map(|f| f["target"].as_str().map(str::to_string).unwrap_or_else(|| f["target"].to_string())).collect();
+                        let before = if done.is_empty() { "No field was filled".to_string() } else { format!("Filled {}", done.join(", ")) };
+                        bail!("{before}; then {} failed: {error}", field.spec.label());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if submit {
+                input.press("Enter").await?;
+            }
+            out.insert("filled".into(), json!(filled));
+            if submit {
+                out.insert("submitted".into(), json!(true));
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool) -> Result<Value> {
+    let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
+    let label = target_label(&field.spec, &resolved.label);
+    let kind = c.page.call_element(&resolved.element, "kind", vec![], false).await?;
+    let kind = kind.as_str().unwrap_or("other").to_string();
+    match kind.as_str() {
+        "checkbox" | "radio" => {
+            let desired = match (&field.checked, &field.value) {
+                (Some(checked), _) => *checked,
+                (None, Some(value)) => !matches!(value.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0" | "unchecked" | ""),
+                (None, None) => bail!("{} is a {kind}; pass checked: true or false", label),
+            };
+            let current = c.page.call_element(&resolved.element, "isChecked", vec![], true).await?.as_bool().unwrap_or(false);
+            if current != desired {
+                if kind == "radio" && !desired {
+                    bail!("{} is a radio button; check another option instead of unchecking it", label);
+                }
+                let (_, at) = actions::locate(&c.page, &c.tab_state, input, &field.spec, PointerOptions { timeout, force, position: None, hit_test: true, enabled: true }).await?;
+                input.click(at, "left", 1).await?;
+                let now = c.page.call_element(&resolved.element, "isChecked", vec![], true).await.ok().and_then(|v| v.as_bool());
+                if now == Some(current) {
+                    bail!("Clicking {} did not change its checked state", label);
+                }
+            }
+            Ok(json!({ "target": label, "checked": desired }))
+        }
+        "select" | "select-multiple" => {
+            let value = field.value.as_ref().ok_or_else(|| anyhow!("{} is a select; pass the option's value or label as value", label))?;
+            let selected = select_options(c, &resolved.element, &[json!({ "valueOrLabel": value })], timeout).await?;
+            Ok(json!({ "target": label, "selected": selected }))
+        }
+        "file" => bail!("{} is a file input; use upload", label),
+        _ => {
+            if field.checked.is_some() {
+                bail!("{} is not a checkbox; pass value instead of checked", label);
+            }
+            let deadline = Instant::now() + timeout;
+            actions::wait_editable(&c.page, &resolved, deadline, force).await?;
+            let resolved = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            let label = target_label(&field.spec, &resolved.label);
+            let text = field.value.clone().unwrap_or_default();
+            let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+            match state.as_str() {
+                Some("needsinput") => {
+                    // Input goes to whatever has focus: make sure that is the field.
+                    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                        bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
+                    }
+                    if text.is_empty() {
+                        input.press("Delete").await?;
+                    } else {
+                        input.insert_text(&text).await?;
+                    }
+                }
+                Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
+                _ => {}
+            }
+            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            if secret {
+                return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
+            }
+            Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+        }
+    }
+}
+
+// type / press
+
+async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Option<Value>> {
+    let Some(spec) = Spec::from_args(args) else { return Ok(None) };
+    let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
+    if input.human() {
+        // A person clicks into the field before typing, unless it already has focus.
+        let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
+            return Ok(Some(target_label(&spec, &resolved.label)));
+        }
+        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
+        let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+        input.click(at, "left", 1).await?;
+        let label = target_label(&spec, &resolved.label);
+        // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
+        if !was_focused && args.get("position").is_none() {
+            c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
+        }
+        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+            // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
+            c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+            if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+            }
+        }
+        return Ok(Some(label));
+    }
+    let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+    let label = target_label(&spec, &resolved.label);
+    let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+    if focused.as_str() == Some("error:notconnected") {
+        bail!("{} was removed from the page", label);
+    }
+    // Keys go to whatever has focus: make sure that is the target.
+    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+        bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
+    }
+    Ok(Some(label))
+}
+
+async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "type").await?;
+    let text = str_arg(&args, "text").ok_or_else(|| anyhow!("type needs text"))?.to_string();
+    let delay = args.get("delay").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 2_000.0);
+    let submit = bool_arg(&args, "submit");
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            if let Some(target) = focus_target(c, input, &args).await? {
+                out.insert("target".into(), target);
+            }
+            input.type_text(&text, delay).await?;
+            if submit {
+                input.press("Enter").await?;
+            }
+            out.insert("typed".into(), json!(text.chars().count()));
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "press").await?;
+    let keys: Vec<String> = match args.get("key") {
+        Some(Value::String(key)) => vec![key.clone()],
+        Some(Value::Array(keys)) => keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+        _ => bail!("press needs a key, like \"Enter\", \"Control+A\" or [\"Tab\", \"Tab\", \"Enter\"]"),
+    };
+    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            if let Some(target) = focus_target(c, input, &args).await? {
+                out.insert("target".into(), target);
+            }
+            for _ in 0..count {
+                for key in &keys {
+                    input.press(key).await?;
+                }
+            }
+            out.insert("pressed".into(), json!(keys));
+            Ok(())
+        })
+    })
+    .await
+}
+
+// select
+
+async fn select_options(c: &Ctx, element: &crate::page::Element, options: &[Value], timeout: Duration) -> Result<Value> {
+    // Options that load late get a short wait; a select whose options are all there fails fast with them listed.
+    let deadline = std::time::Instant::now() + timeout.min(Duration::from_millis(500));
+    loop {
+        let result = c.page.call_element(element, "selectOptions", vec![v(options)], true).await?;
+        match result.as_str() {
+            Some("error:optionsnotfound") if std::time::Instant::now() < deadline => {}
+            Some("error:optionsnotfound") => {
+                let available = c.page.call_element(element, "optionLabels", vec![], true).await.unwrap_or(Value::Null);
+                let listed: Vec<String> = available
+                    .as_array()
+                    .map(|a| a.iter().map(|o| {
+                        let (value, label) = (o["value"].as_str().unwrap_or(""), o["label"].as_str().unwrap_or(""));
+                        let disabled = if o["disabled"] == true { " (disabled)" } else { "" };
+                        if value == label { format!("{label:?}{disabled}") } else { format!("{label:?} (value {value:?}){disabled}") }
+                    }).collect())
+                    .unwrap_or_default();
+                let wanted: Vec<String> = options.iter().map(|o| o.as_object().and_then(|m| m.values().next()).map(Value::to_string).unwrap_or_default()).collect();
+                if listed.is_empty() {
+                    bail!("No option matches {}; the select has no options", wanted.join(", "));
+                }
+                bail!("No option matches {}. Options: {}", wanted.join(", "), listed.join(", "));
+            }
+            Some("error:optionnotenabled") => bail!("The option is disabled"),
+            Some("error:notconnected") => bail!("The select was removed from the page"),
+            _ => return Ok(result),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Reads a `<select>`: whether it is a single select, its current index, and each option's value and state. None
+/// when the element is not a select or cannot be read, so the caller sets the option directly instead.
+async fn select_state(c: &Ctx, element: &crate::page::Element) -> Option<Value> {
+    const DECLARATION: &str = r#"function (element) {
+        if (!(element instanceof HTMLSelectElement)) return null;
+        return {
+            multiple: element.multiple,
+            disabled: element.disabled,
+            selectedIndex: element.selectedIndex,
+            options: Array.from(element.options).map((option, index) => ({
+                index,
+                value: option.value,
+                label: option.label,
+                disabled: option.disabled || !!(option.parentElement && option.parentElement.nodeName === "OPTGROUP" && option.parentElement.disabled),
+                hidden: !!option.hidden,
+            })),
+        };
+    }"#;
+    let args = [DriverArg::Ref(element.handle.clone())];
+    c.page.call_helpers_fn(&element.frame, DECLARATION, &args, true, false).await.ok().filter(Value::is_object)
+}
+
+/// The index of the first option `wanted` names, matching as selectOptions does (value, label, index).
+fn option_index(state: &Value, wanted: &Value) -> Option<usize> {
+    let entries = state["options"].as_array()?;
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let index = wanted.get("index").and_then(Value::as_u64);
+    let value = wanted.get("value").and_then(Value::as_str);
+    let label = wanted.get("label").and_then(Value::as_str);
+    let value_or_label = wanted.get("valueOrLabel").and_then(Value::as_str);
+    entries.iter().position(|option| {
+        let has_label = option["label"].as_str().unwrap_or("");
+        let matches_label = |text: &str| has_label == text || normalize(has_label) == normalize(text);
+        if index.is_some_and(|index| option["index"].as_u64() != Some(index)) {
+            return false;
+        }
+        if let Some(value) = value
+            && option["value"].as_str() != Some(value)
+        {
+            return false;
+        }
+        if let Some(label) = label
+            && !matches_label(label)
+        {
+            return false;
+        }
+        if let Some(text) = value_or_label
+            && option["value"].as_str() != Some(text)
+            && !matches_label(text)
+        {
+            return false;
+        }
+        true
+    })
+}
+
+/// Focuses the select and says whether it now has focus; None when it cannot be focused (removed, disabled, hidden).
+async fn focus_select(c: &Ctx, element: &crate::page::Element) -> Option<bool> {
+    c.page.call_element(element, "focus", vec![], true).await.ok()?;
+    c.page.call_element(element, "isFocused", vec![], false).await.ok()?.as_bool()
+}
+
+/// If the target option's label starts with an ASCII alphanumeric character that no other enabled, visible option
+/// shares, pressing that single character selects it via the browser's native type-ahead on macOS, Linux and Windows
+/// without opening a native popup or firing intermediate change events.
+fn unique_typeahead_char(entries: &[Value], target_index: usize) -> Option<char> {
+    let first_alnum = |option: &Value| -> Option<char> {
+        let ch = option["label"].as_str()?.trim().chars().next()?;
+        ch.is_ascii_alphanumeric().then(|| ch.to_ascii_lowercase())
+    };
+    let wanted = first_alnum(entries.get(target_index)?)?;
+    let collision = entries.iter().enumerate().any(|(i, option)| {
+        i != target_index
+            && option["disabled"].as_bool() != Some(true)
+            && option["hidden"].as_bool() != Some(true)
+            && first_alnum(option) == Some(wanted)
+    });
+    (!collision).then_some(wanted)
+}
+
+/// Selects a single option with one trusted key press (unique first-letter type-ahead on all platforms, or a single
+/// arrow press on Linux/Windows), so the page sees one trusted key + input/change event without intermediate onchange
+/// triggers or macOS native popups. Returns None when selectOptions should set it directly instead.
+async fn select_by_key(c: &Ctx, input: &mut Input<'_>, element: &crate::page::Element, options: &[Value]) -> Result<Option<Value>> {
+    if !input.human() || options.len() != 1 {
+        return Ok(None);
+    }
+    let Some(state) = select_state(c, element).await else { return Ok(None) };
+    if state["multiple"].as_bool() != Some(false) || state["disabled"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let Some(target_index) = option_index(&state, &options[0]) else { return Ok(None) };
+    let Some(entries) = state["options"].as_array() else { return Ok(None) };
+    let Some(target) = entries.get(target_index) else { return Ok(None) };
+    // A disabled or hidden option is not reachable with the keyboard (selectOptions reports the disabled one).
+    if target["disabled"].as_bool() == Some(true) || target["hidden"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    let current_index = state["selectedIndex"].as_i64().unwrap_or(-1);
+    let delta = target_index as i64 - current_index;
+    if delta == 0 {
+        return Ok(Some(json!([target["value"].clone()])));
+    }
+    if let Some(ch) = unique_typeahead_char(entries, target_index) {
+        if focus_select(c, element).await != Some(true) {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 4];
+        input.type_text(ch.encode_utf8(&mut buf), 0.0).await?;
+        let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
+        if landed == Some(target_index as i64) {
+            return Ok(Some(json!([target["value"].clone()])));
+        }
+        return Ok(None);
+    }
+    // On macOS, ArrowDown/Up on a closed `<select>` opens the native popup menu instead of moving `selectedIndex`.
+    if input.mac() {
+        return Ok(None);
+    }
+    // Arrow keys skip options that are disabled or hidden; only take the key path when one press lands directly on
+    // the target so pages with onchange handlers never see intermediate values.
+    let (first, last, key) = if delta > 0 { (current_index + 1, target_index as i64, "ArrowDown") } else { (target_index as i64, current_index - 1, "ArrowUp") };
+    let steps = (first..=last)
+        .filter(|index| entries.get(*index as usize).is_some_and(|option| option["disabled"].as_bool() != Some(true) && option["hidden"].as_bool() != Some(true)))
+        .count();
+    if steps != 1 {
+        return Ok(None);
+    }
+    if focus_select(c, element).await != Some(true) {
+        return Ok(None);
+    }
+    input.press(key).await?;
+    let landed = select_state(c, element).await.and_then(|state| state["selectedIndex"].as_i64());
+    if landed != Some(target_index as i64) {
+        return Ok(None);
+    }
+    Ok(Some(json!([target["value"].clone()])))
+}
+
+async fn select(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "select").await?;
+    let spec = Spec::from_args(&args).ok_or_else(|| anyhow!("select needs a ref or a selector"))?;
+    let values: Vec<Value> = match args.get("values").or_else(|| args.get("value")) {
+        Some(Value::String(value)) => vec![json!(value)],
+        Some(Value::Number(value)) => vec![json!(value.to_string())],
+        Some(Value::Array(values)) => values.clone(),
+        _ => bail!("select needs values: the option values or labels to select"),
+    };
+    let by = str_arg(&args, "by").unwrap_or("valueOrLabel").to_string();
+    let options: Vec<Value> = values
+        .iter()
+        .map(|value| match by.as_str() {
+            "index" => Ok(json!({ "index": value.as_u64().or_else(|| value.as_str().and_then(|s| s.parse().ok())).ok_or_else(|| anyhow!("index values must be numbers"))? })),
+            "value" => Ok(json!({ "value": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
+            "label" => Ok(json!({ "label": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
+            _ => Ok(json!({ "valueOrLabel": value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()) })),
+        })
+        .collect::<Result<_>>()?;
+    let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+            // A person chooses with the keyboard, so the page sees trusted key and change events; anything the keys
+            // can't reach is set directly.
+            let selected = match select_by_key(c, input, &resolved.element, &options).await? {
+                Some(selected) => selected,
+                None => select_options(c, &resolved.element, &options, timeout).await?,
+            };
+            out.insert("target".into(), target_label(&spec, &resolved.label));
+            out.insert("selected".into(), selected);
+            Ok(())
+        })
+    })
+    .await
+}
+
+// drag
+
+fn endpoint(value: Option<&Value>, name: &str) -> Result<(Option<Spec>, Option<Point>)> {
+    let value = value.ok_or_else(|| anyhow!("drag needs {name}: a ref, a selector, or x and y"))?;
+    if let Some(r) = value.as_str() {
+        return Ok((Some(if target::is_compact_ref(r) || target::parse_aria_ref(r).is_some() { Spec::Ref(r.into()) } else { Spec::Selector(r.into()) }), None));
+    }
+    let spec = Spec::from_args(value);
+    let point = actions::point_arg(value);
+    if spec.is_none() && point.is_none() {
+        bail!("drag {name} needs a ref, a selector, or x and y");
+    }
+    Ok((spec, point))
+}
+
+async fn drag(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "drag").await?;
+    let (from_spec, from_point) = endpoint(args.get("from"), "from")?;
+    let (to_spec, to_point) = endpoint(args.get("to"), "to")?;
+    let steps = args.get("steps").and_then(Value::as_u64).unwrap_or(10).clamp(1, 100) as usize;
+    let options = pointer_options(&args, true);
+    run_action(&c, AfterOptions::default(), move |c, input, out| {
+        Box::pin(async move {
+            let from = match &from_spec {
+                Some(spec) => {
+                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, options).await?;
+                    out.insert("from".into(), target_label(spec, &resolved.label));
+                    at
+                }
+                None => from_point.unwrap(),
+            };
+            let to = match &to_spec {
+                Some(spec) => {
+                    let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { hit_test: false, ..options }).await?;
+                    out.insert("to".into(), target_label(spec, &resolved.label));
+                    at
+                }
+                None => to_point.unwrap(),
+            };
+            let outcome = input.drag(from, to, steps).await?;
+            if outcome == DragOutcome::Dropped {
+                out.insert("html5".into(), json!(true));
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+// scroll
+
+async fn scroll(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open_input(&ctx, &args, "scroll").await?;
+    let spec = Spec::from_args(&args);
+    let dx = args.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+    let dy = args.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
+    let to = str_arg(&args, "to").map(str::to_string);
+    if let Some(edge) = &to
+        && !matches!(edge.as_str(), "top" | "bottom" | "left" | "right") {
+            bail!("to must be top, bottom, left or right");
+        }
+    let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    run_action(&c, AfterOptions { expect_navigation: false, ..AfterOptions::default() }, move |c, input, out| {
+        Box::pin(async move {
+            let main = c.page.main_frame();
+            let element = match &spec {
+                Some(spec) => Some(target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout, act: true }).await?),
+                None => None,
+            };
+            if let Some(resolved) = &element {
+                out.insert("target".into(), target_label(spec.as_ref().unwrap(), &resolved.label));
+            }
+            let frame = element.as_ref().map(|r| r.element.frame.clone()).unwrap_or_else(|| main.clone());
+            // Report the scroll position of what was scrolled: the element when it scrolls itself, else its
+            // document.
+            let scrolls_itself = match &element {
+                Some(_) if to.is_some() => true,
+                Some(resolved) if dx != 0.0 || dy != 0.0 => {
+                    let state = c.page.call_element(&resolved.element, "scrollState", vec![], false).await?;
+                    state["height"].as_f64().unwrap_or(0.0) > state["clientHeight"].as_f64().unwrap_or(0.0) + 1.0
+                        || state["width"].as_f64().unwrap_or(0.0) > state["clientWidth"].as_f64().unwrap_or(0.0) + 1.0
+                }
+                _ => false,
+            };
+            let read = || async {
+                match &element {
+                    Some(resolved) if scrolls_itself => c.page.call_element(&resolved.element, "scrollState", vec![], false).await,
+                    _ => c.page.call_value(&frame, "scrollState", vec![Arg::Value(Value::Null)], false).await,
+                }
+            };
+            let start = read().await?;
+            if let Some(edge) = &to {
+                let arg = element.as_ref().map(|r| Arg::Element(r.element.clone())).unwrap_or(Arg::Value(Value::Null));
+                c.page.call_value(&frame, "scrollTo", vec![arg, v(edge)], false).await?;
+            } else if dx != 0.0 || dy != 0.0 {
+                let at = match &spec {
+                    Some(spec) => {
+                        let (_, at) = actions::locate(&c.page, &c.tab_state, input, spec, PointerOptions { timeout, force: false, position: None, hit_test: false, enabled: false }).await?;
+                        at
+                    }
+                    None => {
+                        // A page-level scroll goes over the page's own scroller, not a nested scrollable area the
+                        // pointer happens to be over.
+                        let point = c.page.call_value(&main, "pageScrollPoint", vec![], false).await.unwrap_or(Value::Null);
+                        match (point["x"].as_f64(), point["y"].as_f64()) {
+                            (Some(x), Some(y)) => Point { x, y },
+                            _ => {
+                                let vp = c.page.call_value(&main, "viewport", vec![], false).await?;
+                                Point { x: vp["width"].as_f64().unwrap_or(800.0) / 2.0, y: vp["height"].as_f64().unwrap_or(600.0) / 2.0 }
+                            }
+                        }
+                    }
+                };
+                input.wheel(at, dx, dy).await?;
+                let moved = settle_scroll(&read, &start).await?;
+                // Right after a navigation Chrome can drop wheel events it can't hit-test yet: send it again, at
+                // once, when nothing moved but there was room to.
+                let room = if dy > 0.0 {
+                    start["y"].as_f64().unwrap_or(0.0) + start["clientHeight"].as_f64().unwrap_or(0.0) < start["height"].as_f64().unwrap_or(0.0) - 2.0
+                } else if dy < 0.0 {
+                    start["y"].as_f64().unwrap_or(0.0) > 0.0
+                } else if dx > 0.0 {
+                    start["x"].as_f64().unwrap_or(0.0) + start["clientWidth"].as_f64().unwrap_or(0.0) < start["width"].as_f64().unwrap_or(0.0) - 2.0
+                } else {
+                    start["x"].as_f64().unwrap_or(0.0) > 0.0
+                };
+                if moved["x"] == start["x"] && moved["y"] == start["y"] && room {
+                    input.wheel_direct(at, dx, dy).await?;
+                }
+            } else if let Some(resolved) = &element {
+                actions::scroll_into_view(&c.page, input, &resolved.element).await?;
+            } else {
+                bail!("scroll needs deltaX/deltaY, to, or a ref/selector to scroll into view");
+            }
+            let state = settle_scroll(&read, &start).await?;
+            let y = state["y"].as_f64().unwrap_or(0.0);
+            let height = state["height"].as_f64().unwrap_or(0.0);
+            let client = state["clientHeight"].as_f64().unwrap_or(0.0);
+            out.insert("scrollX".into(), state["x"].clone());
+            out.insert("scrollY".into(), json!(y));
+            out.insert("scrollHeight".into(), json!(height));
+            out.insert("viewportHeight".into(), json!(client));
+            out.insert("atBottom".into(), json!(y + client >= height - 2.0));
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The scroll position once scrolling settles: it moved from `start` and held still for 150 ms, or it never moved
+/// within 400 ms; at most about 1.2 s.
+async fn settle_scroll<F, Fut>(read: &F, start: &Value) -> Result<Value>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let began = std::time::Instant::now();
+    let mut state = read().await?;
+    let mut still_since = std::time::Instant::now();
+    while began.elapsed() < Duration::from_millis(1_200) {
+        let moved = state["x"] != start["x"] || state["y"] != start["y"];
+        if moved && still_since.elapsed() >= Duration::from_millis(150) {
+            break;
+        }
+        if !moved && began.elapsed() >= Duration::from_millis(400) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let next = read().await?;
+        if next["x"] != state["x"] || next["y"] != state["y"] {
+            still_since = std::time::Instant::now();
+        }
+        state = next;
+    }
+    Ok(state)
+}
+
+// eval
+
+const MAX_EVAL_CHARS: usize = 100_000;
+
+async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open(&ctx, &args).await?;
+    let expression = str_arg(&args, "expression").ok_or_else(|| anyhow!("eval needs an expression"))?.to_string();
+    let world = str_arg(&args, "world").unwrap_or("isolated");
+    if !matches!(world, "isolated" | "main") {
+        bail!("world must be isolated or main");
+    }
+    let main_world = world == "main";
+    let timeout = timeout_arg(&args, 30_000);
+    c.page.ensure_no_dialog()?;
+    let spec = Spec::from_args(&args);
+    let arg = args.get("arg").cloned();
+    let element = match &spec {
+        Some(spec) => Some(target::resolve(&c.page, &c.tab_state, spec, ResolveOptions { timeout: timeout.min(Duration::from_millis(ACTION_TIMEOUT_MS)), act: false }).await?),
+        None => None,
+    };
+    let frame = match (&element, str_arg(&args, "frame")) {
+        (Some(resolved), _) => resolved.element.frame.clone(),
+        (None, Some(selector)) => {
+            let found = target::resolve(&c.page, &c.tab_state, &Spec::Selector(selector.into()), ResolveOptions { timeout: Duration::from_millis(ACTION_TIMEOUT_MS), act: false }).await?;
+            c.page.content_frame(&found.element, Duration::from_secs(5)).await?
+        }
+        (None, None) => c.page.main_frame(),
+    };
+    let page = c.page.clone();
+    let callable = element.is_some() || arg.is_some();
+    let generation = |page: &TabPage| page.frame(&page.main_frame()).map(|f| f.generation);
+    let started_generation = generation(&page);
+    let mut attempt = 0;
+    let outcome = loop {
+        attempt += 1;
+        let run = async {
+            let target = match &element {
+                Some(resolved) => eval::element_target(&page, &resolved.element, main_world).await?,
+                None => eval::frame_target(&page, &frame, main_world).await?,
+            };
+            let compile = Some(frame.clone());
+            Ok::<_, anyhow::Error>((target, compile))
+        };
+        let (target, compile) = match run.await {
+            Ok(ready) => ready,
+            Err(error) if eval::is_lost(&error) && attempt < 2 && element.is_none() && generation(&page) == started_generation => continue,
+            Err(error) if eval::is_lost(&error) => {
+                c.page.release().await;
+                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
+                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
+                return Err(eval::lost_context(&page, navigated));
+            }
+            Err(error) => {
+                c.page.release().await;
+                return Err(error);
+            }
+        };
+        let frame_used = target.frame_id().to_string();
+        let result = tokio::time::timeout(timeout, eval::run(&page, &target, compile, &expression, arg.as_ref(), callable)).await;
+        match result {
+            Err(_) => {
+                let stopped = eval::stop(&page, &frame_used).await;
+                c.page.release().await;
+                match stopped {
+                    eval::Stop::Stopped => bail!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
+                    eval::Stop::Idle => bail!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
+                    eval::Stop::Stuck => bail!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+                }
+            }
+            Ok(Err(error)) if eval::is_lost(&error) => {
+                // The navigation's events can trail the error: give them a moment.
+                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
+                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
+                // A stale context that ran nothing: run it once more in a fresh one.
+                if !navigated && attempt < 2 && element.is_none() {
+                    continue;
+                }
+                c.page.release().await;
+                return Err(eval::lost_context(&page, navigated));
+            }
+            Ok(other) => break other,
+        }
+    };
+    c.page.release().await;
+    let (value, hint) = match outcome? {
+        eval::Outcome::Value(value) => (value, None),
+        eval::Outcome::Undefined { block } => {
+            let hint = (block && !eval::has_return(&expression)).then_some(
+                "The code ran as statements and returned nothing: statements must `return` their result (e.g. `const t = document.title; return t`).",
+            );
+            (Value::Null, hint)
+        }
+    };
+    if let Some(hint) = hint {
+        return Ok(ToolOutput { structured_content: Some(json!({ "value": null, "hint": hint })), ..json_output(json!({ "result": null, "hint": hint })) });
+    }
+    let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
+    let chars = text.chars().count();
+    if chars > MAX_EVAL_CHARS {
+        let cut: String = text.chars().take(MAX_EVAL_CHARS).collect();
+        let note = format!("the result is {chars} characters; return less, or pick the fields you need");
+        return Ok(ToolOutput { structured_content: Some(json!({ "value": null, "truncated": note })), ..ToolOutput::text(format!("{cut}\n… [truncated: {note}]")) });
+    }
+    Ok(ToolOutput { structured_content: Some(json!({ "value": value })), ..ToolOutput::text(text) })
+}
+
+// wait_for
+
+async fn wait_for(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open(&ctx, &args).await?;
+    let conditions = navigation::parse_wait_for(&args)?;
+    if conditions.text.is_none() && conditions.text_gone.is_none() && conditions.url.is_none() && conditions.url_regex.is_none() && conditions.spec.is_none() && conditions.load.is_none() && conditions.ms.is_none() {
+        bail!("wait_for needs a condition: text, textGone, url, urlRegex, ref or selector (with state), load, or ms");
+    }
+    let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
+    let started = std::time::Instant::now();
+    let waited = navigation::wait_for(&c.page, &c.tab_state, &conditions, timeout).await;
+    c.page.release().await;
+    let waited = waited?;
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    if !waited.is_empty() {
+        out.insert("waitedFor".into(), json!(waited));
+    }
+    out.insert("waitedMs".into(), json!(started.elapsed().as_millis() as u64));
+    out.insert("url".into(), json!(c.page.main_url()));
+    if let Some(dialog) = c.page.dialog() {
+        out.insert("dialog".into(), json!({ "type": dialog.kind, "message": dialog.message, "pending": true }));
+    }
+    Ok(json_output(Value::Object(out)))
+}
+
+// dialog
+
+async fn dialog(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
+    let c = open(&ctx, &args).await?;
+    let action = str_arg(&args, "action").unwrap_or("status");
+    let mut out = Map::new();
+    if let Some(auto) = str_arg(&args, "auto") {
+        let policy = match auto {
+            "accept" => Some(DialogPolicy::Accept),
+            "dismiss" => Some(DialogPolicy::Dismiss),
+            "off" | "manual" => None,
+            other => bail!("auto must be accept, dismiss or off; got {other:?}"),
+        };
+        let prompt_text = if policy == Some(DialogPolicy::Accept) { str_arg(&args, "promptText").map(str::to_string) } else { None };
+        c.page.set_dialog_policy(policy, prompt_text);
+        out.insert("auto".into(), json!(auto));
+    }
+    match action {
+        "status" => {}
+        "accept" | "dismiss" => {
+            let before = aftermath::before(&c.ctx, &c.page).await;
+            let handled = c.page.handle_dialog(action == "accept", str_arg(&args, "promptText")).await?;
+            out.insert("handled".into(), json!({ "type": handled.kind, "message": handled.message, "action": action }));
+            let extra = aftermath::after(&c.ctx, &c.page, &before, AfterOptions::default()).await;
+            out.extend(extra);
+            return Ok(json_output(Value::Object(out)));
+        }
+        other => bail!("action must be status, accept or dismiss; got {other:?}"),
+    }
+    match c.page.dialog() {
+        Some(dialog) => {
+            out.insert("dialog".into(), serde_json::to_value(dialog)?);
+        }
+        None => {
+            out.insert("dialog".into(), Value::Null);
+        }
+    }
+    out.insert("autoPolicy".into(), json!(match c.page.dialog_policy() { Some(DialogPolicy::Accept) => "accept", Some(DialogPolicy::Dismiss) => "dismiss", _ => "off" }));
+    Ok(json_output(Value::Object(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabState};
+
+    /// A browser whose only tab is read-only; CDP work is counted, so a refusal can be shown to come before it.
+    #[derive(Default)]
+    struct ReadOnlyBrowser {
+        cdp_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Browser for ReadOnlyBrowser {
+        async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> {
+            unreachable!("a refused call never opens a tab")
+        }
+        async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
+            Ok(Vec::new())
+        }
+        async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn tab_driver(&self, _tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
+            self.cdp_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("driver was used")
+        }
+        async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> {
+            self.cdp_calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("CDP was used")
+        }
+        async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> {
+            unreachable!("a refused call never hands off")
+        }
+        async fn read_only(&self, _tab: TabId) -> bool {
+            true
+        }
+    }
+
+    fn text_of(output: &ToolOutput) -> String {
+        output
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                browse_core::Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every input tool is refused on a read-only tab before any CDP work, and inspection tools keep working.
+    #[tokio::test]
+    async fn input_tools_refuse_a_read_only_tab_before_cdp() {
+        let browser = Arc::new(ReadOnlyBrowser::default());
+        let ctx = ToolContext { browser: browser.clone(), file_roots: Vec::new() };
+        let list = tools();
+        for tool in &list {
+            let name = tool.spec().name;
+            if !INPUT_TOOLS.contains(&name.as_str()) {
+                continue;
+            }
+            let args = json!({ "tab": 1, "ref": "e1", "selector": "#x", "value": "x", "text": "x", "files": ["/tmp/x"] });
+            let output = tool.call(ctx.clone(), args).await.unwrap();
+            assert!(output.is_error, "{name} should be refused");
+            let text = text_of(&output);
+            assert!(text.contains("read-only"), "{name}: {text}");
+            assert!(text.contains(&format!("browse blocked {name}")), "{name}: {text}");
+        }
+        assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 0, "input tools must not touch CDP on a read-only tab");
+
+        // Read-only tabs keep what they need to inspect pages: eval reaches the page (and here, the fake's CDP).
+        let eval = list.iter().find(|tool| tool.spec().name == "eval").unwrap();
+        let output = eval.call(ctx, json!({ "tab": 1, "expression": "1" })).await.unwrap();
+        assert!(output.is_error);
+        let text = text_of(&output);
+        assert!(text.contains("CDP was used") && !text.contains("read-only"), "{text}");
+        assert_eq!(browser.cdp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The keyboard path finds the same option selectOptions would, and only when it names exactly one.
+    #[test]
+    fn option_index_matches_like_select_options() {
+        let state = json!({ "options": [
+            { "index": 0, "value": "us", "label": "United States" },
+            { "index": 1, "value": "ca", "label": "Canada" },
+        ]});
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "us" })), Some(0));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Canada \n" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "value": "ca" })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "label": "United  States" })), Some(0));
+        assert_eq!(option_index(&state, &json!({ "index": 1 })), Some(1));
+        assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Atlantis" })), None);
+    }
+}

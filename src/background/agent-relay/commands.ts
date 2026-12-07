@@ -4,14 +4,9 @@ import {
   parseExtensionCommand,
   type ExtensionCommand,
   type JsonObject,
-  type PageStatus,
 } from "../../agent-relay/protocol"
-import type {
-  OffscreenCancelRecordingResult,
-  OffscreenStatusRecordingResult,
-  OffscreenStopRecordingResult,
-} from "../../agent-relay/recording-types"
-import type { AgentRelayUpdate, RelayAutoUpdate, RelayOverrides } from "../../shared/protocol"
+import { MUTE_TABS_KEY, muteTabs, type RelayOverrides } from "../../shared/protocol"
+import type { RelayContext } from "./context"
 import { AgentGroups } from "./groups"
 import { AgentWindow } from "./window"
 import { DebuggerHub } from "../debugger-hub"
@@ -32,12 +27,12 @@ import {
   text,
   TIMED_OUT,
   withTimeout,
-  type AgentBadge,
   type AgentRelayLog,
 } from "./wire"
 
-// The relay's tabs.create RPC times out after 15 s (cli/src/relay/rpc.ts); the handler answers within 12 s so the
-// reply still has time to arrive. A Chrome call that never settles (tab groups in Dia) must not use that up.
+// The relay's tabs.create RPC waits 30 s by default (cli/src/relay/rpc.ts, OPENCODE_BROWSER_EXTENSION_TIMEOUT_MS); the
+// handler answers within 12 s so the reply still has time to arrive. A Chrome call that never settles (tab groups in
+// Dia) must not use that up.
 // The budget includes beginCreate and opening the tab, so a slow open shortens the about:blank load wait.
 const CREATE_BUDGET_MS = 12_000
 // Vivaldi accepts a debugger attach on a tab that is still loading but then never answers its commands. The relay
@@ -60,32 +55,44 @@ async function waitUntilLoaded(tabId: number, log: AgentRelayLog, deadline: numb
   log.add("tabs.create.loadingTimeout", { tabId })
 }
 
-export function createRelayCommands(deps: {
-  readonly log: AgentRelayLog
-  readonly cdp: { count: number; errors: number }
-  readonly relayTabs: Set<number>
-  readonly recordingTabs: Set<number>
-  readonly pageStatuses: Map<number, PageStatus>
-  readonly badges: Map<number, AgentBadge>
-  readonly currentSocket: () => WebSocket | undefined
-  readonly notify: () => void
-  readonly badgesChanged: () => void
-  readonly forget: (tabId: number) => void
-  readonly reload: () => void
-  readonly setRelayInfo: (info: {
-    readonly overrides: RelayOverrides | undefined
-    readonly autoUpdate: RelayAutoUpdate | undefined
-    readonly browser: { id: string; name: string } | undefined
-  }) => void
-  readonly setUpdateNotice: (notice: AgentRelayUpdate | undefined) => void
-  readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
-  readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
-  readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
-  /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
-  readonly consumeCanceledUngroup: (tabId: number) => boolean
-  readonly startRecording: (params: JsonObject | undefined) => Promise<JsonObject>
-  readonly recordingCall: <Result>(action: string, tabId: number) => Promise<Result>
-}) {
+/** Pages whose address the relay may see: another extension's page or the browser's own stay as it last knew them. */
+const REPORTED_PROTOCOLS = new Set(["http:", "https:", "file:", "about:"])
+function reportedPage(tab: chrome.tabs.Tab): { url: string; title: string } | undefined {
+  if (!tab.url) return undefined
+  let protocol: string
+  try {
+    protocol = new URL(tab.url).protocol
+  } catch {
+    return undefined
+  }
+  return REPORTED_PROTOCOLS.has(protocol) ? { url: tab.url, title: tab.title ?? "" } : undefined
+}
+
+/** The url and title of each of `tabIds` the relay may see, by tab id; a tab that's gone is left out. */
+async function pagesOf(tabIds: readonly number[]): Promise<Record<string, { url: string; title: string }>> {
+  const tabs = await Promise.all(
+    tabIds.map((tabId) => withTimeout(chrome.tabs.get(tabId), TAB_PAGE_MS).catch(() => undefined)),
+  )
+  const pages: Record<string, { url: string; title: string }> = {}
+  for (const tab of tabs) {
+    if (!tab || tab === TIMED_OUT || tab.id === undefined) continue
+    const page = reportedPage(tab)
+    if (page) pages[tab.id] = page
+  }
+  return pages
+}
+const TAB_PAGE_MS = 1_500
+
+export function createRelayCommands(
+  ctx: RelayContext,
+  ops: {
+    readonly sendCommand: (params: JsonObject | undefined) => Promise<JsonObject>
+    readonly group: (tabId: number, sessionId: string | undefined, current: WebSocket) => Promise<number>
+    readonly ungroup: (tabId: number, options?: { finished?: boolean; released?: boolean }) => Promise<void>
+    /** True for the first `tabs.ungroup` after a debugging-bar cancel of a tab an agent opened: it must stay as it is. */
+    readonly consumeCanceledUngroup: (tabId: number) => boolean
+  },
+) {
   /** Each tab's page status deliveries, in order (see deliverPageStatus). */
   const pageDeliveries = new Map<number, Promise<void>>()
 
@@ -98,7 +105,7 @@ export function createRelayCommands(deps: {
    */
   const deliverPageStatus = (tabId: number): Promise<void> => {
     const run = (pageDeliveries.get(tabId) ?? Promise.resolve()).then(async () => {
-      const page = deps.pageStatuses.get(tabId)
+      const page = ctx.pageStatuses.get(tabId)
       if (!page) {
         await HandoffNotice.clear(tabId)
         // Restricted pages have no content script; the status is best-effort there.
@@ -109,7 +116,7 @@ export function createRelayCommands(deps: {
       // card after all when no notification can be shown).
       await HandoffNotice.sync(tabId, page, sessionName)
       // A newer status arrived meanwhile; its own delivery, queued behind this one, sends it.
-      if (deps.pageStatuses.get(tabId) !== page) return
+      if (ctx.pageStatuses.get(tabId) !== page) return
       await PageScripts.send(tabId, { action: "page-status.set", status: HandoffNotice.forPage(tabId, page) })
     })
     const settled = run.catch(() => undefined)
@@ -141,31 +148,45 @@ export function createRelayCommands(deps: {
           throw error
         }
         if (clicked) void ToolbarNotice.clear(tabId)
-        deps.relayTabs.add(tabId)
-        deps.notify()
+        // Popups adopted while an agent worked in a lent tab weren't tracked by popups.ts; track them once attached.
+        if (params?.agent === true) TabCleanup.track(tabId)
+        else await TabCleanup.setReleased(tabId, false)
+        ctx.relayTabs.add(tabId)
+        ctx.notify()
         return {}
       }
       case "debugger.detach": {
         const tabId = number(params, "tabId")
-        deps.forget(tabId)
+        ctx.forget(tabId)
         await DebuggerHub.detach(tabId)
-        await deps.ungroup(tabId, { finished: true })
+        // A released agent tab stays as it is: grouped and tracked, so the idle-cleanup setting (never, or a
+        // number of minutes) decides when it closes. Any other detach finishes with the tab.
+        if (params?.release === true) await TabCleanup.setReleased(tabId, true)
+        else await ops.ungroup(tabId, { finished: true })
         return {}
       }
       case "debugger.sendCommand":
         TabCleanup.touch(number(params, "tabId"))
-        return deps.sendCommand(params)
+        return ops.sendCommand(params)
       case "tabs.create": {
         // In the background of the user's window (or the agents' own unfocused window, by setting), never in front
         // of the user's tabs.
         const url = typeof params?.url === "string" ? params.url : "about:blank"
         const active = params?.active === true
-        deps.log.add("tabs.create.start", { blank: url === "about:blank", active })
+        const keepOpen = params?.keepOpen === true
+        ctx.log.add("tabs.create.start", { blank: url === "about:blank", active })
         const deadline = Date.now() + CREATE_BUDGET_MS
-        const creating = await TabCleanup.beginCreate(url)
+        const creating = await TabCleanup.beginCreate(url, keepOpen)
+        // Read once, before the tab exists: the mute agent tabs setting decides whether this one opens quiet.
+        const muted = muteTabs((await chrome.storage.local.get(MUTE_TABS_KEY))[MUTE_TABS_KEY]) === "on"
         const opened = await AgentWindow.open(url, {
           active,
           ...(AgentWindow.isPlacement(params?.window) ? { override: params.window } : {}),
+          ...(Array.isArray(params?.follow)
+            ? { follow: params.follow.filter((id): id is number => typeof id === "number") }
+            : {}),
+          ...(typeof params?.beside === "number" ? { beside: params.beside } : {}),
+          ...(params?.newWindow === true ? { newWindow: true } : {}),
         }).catch(async (error: unknown) => {
           await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
           throw error
@@ -175,7 +196,7 @@ export function createRelayCommands(deps: {
           void TabCleanup.endCreate(creating)
           throw new Error("Created tab has no id")
         }
-        deps.log.add("tabs.create.window", {
+        ctx.log.add("tabs.create.window", {
           tabId: tab.id,
           windowId: tab.windowId,
           created: opened.created,
@@ -183,21 +204,49 @@ export function createRelayCommands(deps: {
           lastFocused: opened.lastFocused,
           normalWindows: opened.normalWindows,
         })
-        TabCleanup.track(tab.id)
-        // A discarded tab loses the debugger and the agent's page. Issued now but not awaited: the answer must not
-        // wait on it.
-        void chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => undefined)
+        TabCleanup.track(tab.id, { keepOpen })
+        // A discarded tab loses the debugger and the agent's page, and the mute agent tabs setting mutes it. Not
+        // awaited: a Chrome call that hangs must not hold the answer.
+        void chrome.tabs.update(tab.id, { autoDiscardable: false, ...(muted ? { muted: true } : {}) }).catch(() => undefined)
         // The tab is tracked in memory; clearing the creation marker must not hold the answer past the budget.
         await withTimeout(TabCleanup.endCreate(creating), deadline - Date.now())
-        if (url === "about:blank") await waitUntilLoaded(tab.id, deps.log, deadline)
-        return { tabId: tab.id }
+        if (url === "about:blank") await waitUntilLoaded(tab.id, ctx.log, deadline)
+        // Where it went, so the agent knows its tabs' windows (and when a label spans several).
+        return {
+          tabId: tab.id,
+          windowId: tab.windowId,
+          rule: opened.rule,
+          ...(opened.windows ? { windows: [...opened.windows] } : {}),
+        }
       }
+      case "tabs.windows":
+        // The window each of an agent's tabs is in now. Only the tabs the relay names: nothing about other browsing.
+        return {
+          windows: await AgentWindow.windowsOf(
+            Array.isArray(params?.tabIds) ? params.tabIds.filter((id): id is number => typeof id === "number") : [],
+          ),
+        }
+      case "tabs.pages":
+        // Where the relay's tabs are, for those it can't ask through the debugger (detached while a password
+        // manager's prompt is open during a handoff). Only tabs it drives or waits on: nothing about other browsing.
+        return {
+          pages: await pagesOf(
+            Array.isArray(params?.tabIds)
+              ? params.tabIds.filter(
+                  (id): id is number => typeof id === "number" && (ctx.relayTabs.has(id) || ctx.pageStatuses.has(id)),
+                )
+              : [],
+          ),
+        }
       case "tabs.remove":
         await TabCleanup.closeAgentTab(number(params, "tabId"))
         return {}
+      case "tabs.keepOpen":
+        TabCleanup.keepOpen(number(params, "tabId"), params?.keepOpen === true)
+        return {}
       case "tabs.group":
         return {
-          groupId: await deps.group(
+          groupId: await ops.group(
             number(params, "tabId"),
             typeof params?.sessionId === "string" ? params.sessionId : undefined,
             current,
@@ -206,24 +255,24 @@ export function createRelayCommands(deps: {
       case "tabs.ungroup": {
         const tabId = number(params, "tabId")
         // An older relay follows every debugging-bar cancel with this; a tab an agent opened stays grouped and tracked.
-        if (deps.consumeCanceledUngroup(tabId)) return {}
-        await deps.ungroup(tabId)
+        if (ops.consumeCanceledUngroup(tabId)) return {}
+        await ops.ungroup(tabId)
         return {}
       }
       case "action.setAttached": {
         const tabId = number(params, "tabId")
-        if (params?.attached === true) deps.badges.set(tabId, { text: "ON", title: ATTACHED_TITLE })
-        if (params?.attached !== true) deps.badges.delete(tabId)
-        deps.badgesChanged()
+        if (params?.attached === true) ctx.badges.set(tabId, { text: "ON", title: ATTACHED_TITLE })
+        if (params?.attached !== true) ctx.badges.delete(tabId)
+        ctx.badgesChanged()
         return {}
       }
       case "action.setBadge": {
         const tabId = number(params, "tabId")
         const value = typeof params?.text === "string" ? params.text : ""
-        if (!value) deps.badges.delete(tabId)
+        if (!value) ctx.badges.delete(tabId)
         // "ON" keeps our title, which says the toolbar button stops agents.
         if (value)
-          deps.badges.set(tabId, {
+          ctx.badges.set(tabId, {
             text: value,
             ...(value === "ON"
               ? { title: ATTACHED_TITLE }
@@ -231,18 +280,18 @@ export function createRelayCommands(deps: {
                 ? { title: params.title }
                 : {}),
           })
-        deps.badgesChanged()
+        ctx.badgesChanged()
         return {}
       }
       case "pageStatus.set": {
         const tabId = number(params, "tabId")
         const page = pageStatusFromJson(params?.status)
         if (!page) throw new Error("Invalid page status")
-        const wasWaiting = deps.pageStatuses.get(tabId)?.state === "waiting"
-        deps.pageStatuses.set(tabId, page)
+        const wasWaiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
+        ctx.pageStatuses.set(tabId, page)
         // An execute starting or ending counts as use, so idle time runs from the end of the last one.
         TabCleanup.touch(tabId)
-        deps.notify()
+        ctx.notify()
         // A handoff opens the agent's group so the user can find the tab; it folds up again afterwards.
         if (page.state === "waiting") void AgentGroups.expandTab(tabId)
         else if (wasWaiting) void AgentGroups.settleTab(tabId)
@@ -251,33 +300,20 @@ export function createRelayCommands(deps: {
       }
       case "pageStatus.clear": {
         const tabId = number(params, "tabId")
-        const wasWaiting = deps.pageStatuses.get(tabId)?.state === "waiting"
-        deps.pageStatuses.delete(tabId)
+        const wasWaiting = ctx.pageStatuses.get(tabId)?.state === "waiting"
+        ctx.pageStatuses.delete(tabId)
         if (wasWaiting) void AgentGroups.settleTab(tabId)
-        deps.notify()
+        ctx.notify()
         await deliverPageStatus(tabId)
         return {}
       }
       case "runtime.reload":
-        deps.log.add("runtime.reload")
-        deps.reload()
+        ctx.log.add("runtime.reload")
+        ctx.reload()
         return {}
       case "tabs.cleanup": {
         const minutes = typeof params?.idleMinutes === "number" ? Math.max(0, params.idleMinutes) : undefined
-        // One agent's cleanup: its idle time covers only its own tabs (see TabCleanup.cleanup).
-        const own = isJsonObject(params?.own) ? params.own : undefined
-        const ownMinutes = typeof own?.idleMinutes === "number" ? Math.max(0, own.idleMinutes) : undefined
-        const closed = await TabCleanup.cleanup({
-          ...(minutes === undefined ? {} : { minutes }),
-          ...(own
-            ? {
-                own: {
-                  tabIds: Array.isArray(own.tabIds) ? own.tabIds.filter((id) => typeof id === "number") : [],
-                  ...(ownMinutes === undefined ? {} : { minutes: ownMinutes }),
-                },
-              }
-            : {}),
-        })
+        const closed = await TabCleanup.cleanup(minutes === undefined ? {} : { minutes })
         return { closed: closed.map((tab) => ({ tabId: tab.tabId, title: tab.title, idleMinutes: tab.idleMinutes })) }
       }
       case "relay.settings": {
@@ -287,19 +323,18 @@ export function createRelayCommands(deps: {
           ...(fixed.agentWindow === "current" || fixed.agentWindow === "separate"
             ? { agentWindow: fixed.agentWindow }
             : {}),
-          ...(fixed.cursor === "off" || fixed.cursor === "always" ? { cursor: fixed.cursor } : {}),
           ...(fixed.humanInput === "on" || fixed.humanInput === "off" ? { humanInput: fixed.humanInput } : {}),
         }
         const named = isJsonObject(params?.browser) ? params.browser : undefined
-        deps.setRelayInfo({
+        ctx.info = {
           overrides: Object.keys(next).length ? next : undefined,
           autoUpdate: relayAutoUpdate(params?.autoUpdate),
           browser:
             typeof named?.id === "string" && typeof named.name === "string"
               ? { id: named.id, name: named.name }
               : undefined,
-        })
-        deps.notify()
+        }
+        ctx.notify()
         return {}
       }
       // The relay's settings tool: the status page's settings, read or written through storage like the page's own.
@@ -310,34 +345,10 @@ export function createRelayCommands(deps: {
       case "update.notice": {
         const summary = typeof params?.summary === "string" ? params.summary.slice(0, 200) : undefined
         const command = typeof params?.command === "string" ? params.command.slice(0, 1000) : undefined
-        deps.setUpdateNotice(summary && command ? { summary, command } : undefined)
-        deps.notify()
+        ctx.update = summary && command ? { summary, command } : undefined
+        ctx.notify()
         return {}
       }
-      case "recording.start": {
-        const result = await deps.startRecording(params)
-        if (result.success === true) deps.recordingTabs.add(number(params, "tabId"))
-        return result
-      }
-      case "recording.stop":
-        deps.recordingTabs.delete(number(params, "tabId"))
-        return deps.recordingCall<OffscreenStopRecordingResult>("recording.stop", number(params, "tabId")).then((result) =>
-          result.success ? { success: true, tabId: result.tabId, duration: result.duration } : result,
-        )
-      case "recording.status": {
-        const tabId = number(params, "tabId")
-        const result = await deps.recordingCall<OffscreenStatusRecordingResult>("recording.status", tabId)
-        return {
-          isRecording: result.isRecording,
-          tabId,
-          ...(result.startedAt === undefined ? {} : { startedAt: result.startedAt }),
-        }
-      }
-      case "recording.cancel":
-        deps.recordingTabs.delete(number(params, "tabId"))
-        return deps.recordingCall<OffscreenCancelRecordingResult>("recording.cancel", number(params, "tabId")).then((result) =>
-          result.success ? { success: true } : result,
-        )
     }
   }
 
@@ -348,7 +359,7 @@ export function createRelayCommands(deps: {
         parsed = JSON.parse(data)
         return parseExtensionCommand(parsed)
       } catch (error) {
-        deps.log.add("command.invalid", { error: text(error), data: data.slice(0, 200) })
+        ctx.log.add("command.invalid", { error: text(error), data: data.slice(0, 200) })
         current.send(JSON.stringify({ method: "log", params: { level: "error", message: text(error) } }))
         // A command this build doesn't know (an older or newer relay) still gets an answer, so the relay
         // doesn't wait for its timeout.
@@ -368,11 +379,11 @@ export function createRelayCommands(deps: {
     const failed = "error" in reply
     const cdpMethod = command.method === "debugger.sendCommand" ? command.params?.method : undefined
     if (cdpMethod !== undefined) {
-      deps.cdp.count++
-      if (failed) deps.cdp.errors++
+      ctx.cdp.count++
+      if (failed) ctx.cdp.errors++
     }
     if ((command.method !== "ping" && cdpMethod === undefined) || failed || ms >= SLOW_CDP)
-      deps.log.add("command", {
+      ctx.log.add("command", {
         method: command.method,
         cdp: typeof cdpMethod === "string" ? cdpMethod : undefined,
         id: command.id,
@@ -381,12 +392,12 @@ export function createRelayCommands(deps: {
         ok: !failed,
         error: failed ? reply.error : undefined,
       })
-    if (deps.currentSocket() !== current || current.readyState !== WebSocket.OPEN) return
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     // A result larger than the relay accepts (a huge screenshot or response body) fails that one command instead of
     // closing the connection, which would fail every command in flight and make the relay reconnect.
     const serialized = serialize(reply)
     if (serialized === undefined) {
-      deps.log.add("command.tooLarge", { method: command.method, id: command.id })
+      ctx.log.add("command.tooLarge", { method: command.method, id: command.id })
       current.send(
         JSON.stringify({
           id: command.id,

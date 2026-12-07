@@ -73,9 +73,21 @@ describe("classifyChallenge", () => {
 
 describe("challengeWarning", () => {
   test("recommends a handoff for interactive challenges and stopping for blocks", () => {
-    const base = { vendor: "cloudflare" as const, signal: "title: Just a moment...", url: "https://shop.example/a?b", waitedMs: 15_000 }
-    expect(challengeWarning({ ...base, kind: "interactive", status: "blocked", recommendation: "handoff" })).toContain('handoff("Solve the security check on https://shop.example')
-    expect(challengeWarning({ ...base, kind: "block", status: "blocked", recommendation: "stop" })).toContain("Don't retry")
-    expect(challengeWarning({ ...base, kind: "non-interactive", status: "cleared", recommendation: "continue" })).toBeUndefined()
+    // These are the attended-mode warnings; this build disables handoffs by default.
+    const previous = process.env.OPENCODE_BROWSER_DISABLE_HANDOFF
+    process.env.OPENCODE_BROWSER_DISABLE_HANDOFF = "0"
+    try {
+      checkAttendedWarnings()
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_BROWSER_DISABLE_HANDOFF
+      else process.env.OPENCODE_BROWSER_DISABLE_HANDOFF = previous
+    }
   })
 })
+
+function checkAttendedWarnings() {
+  const base = { vendor: "cloudflare" as const, signal: "title: Just a moment...", url: "https://shop.example/a?b", waitedMs: 15_000 }
+  expect(challengeWarning({ ...base, kind: "interactive", status: "blocked", recommendation: "handoff" })).toContain('handoff("Solve the security check on https://shop.example')
+  expect(challengeWarning({ ...base, kind: "block", status: "blocked", recommendation: "stop" })).toContain("Don't retry")
+  expect(challengeWarning({ ...base, kind: "non-interactive", status: "cleared", recommendation: "continue" })).toBeUndefined()
+}

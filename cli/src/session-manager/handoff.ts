@@ -7,6 +7,19 @@
  * matching handoff id or the timeout elapses.
  */
 
+/**
+ * Handoffs to a person are off by default in this build (OPENCODE_BROWSER_DISABLE_HANDOFF unset or 1), for testing how agents behave
+ * unattended. handoff() and demonstrate() return at once without showing a card, notifying or waiting (handoff skips
+ * its `start` action; demonstrate records no steps), and execute reports a warning so the agent works around the step
+ * instead of failing. authenticatedJson skips handoffOnAuthFailure and returns the auth failure. Read per call.
+ * OPENCODE_BROWSER_DISABLE_HANDOFF=0 on the relay restores interactive handoffs.
+ */
+export const disableHandoffEnvironmentVariable = "OPENCODE_BROWSER_DISABLE_HANDOFF"
+/** Handoffs are off by default in this build (as if OPENCODE_BROWSER_DISABLE_HANDOFF=1); set it to 0 to turn them back on. */
+export const handoffsDisabled = (): boolean => (process.env[disableHandoffEnvironmentVariable] ?? "1") !== "0"
+export const handoffDisabledMessage = (message: string): string =>
+  `Handoff skipped (handoffs are disabled; ${disableHandoffEnvironmentVariable}=0 turns them on): no person is available, so "${message}" was not done and any start action did not run. Keep working without the user: verify the page state and find another way forward.`
+
 export type HandoffCancellationReason = "target-detached" | "target-crashed" | "session-stopped"
 
 export type HandoffOutcome =
@@ -21,6 +34,7 @@ type PendingHandoff = {
   targetId: string
   targetSessionId: string
   readonly message: string
+  readonly startedAt: string
   readonly resolve: (outcome: HandoffOutcome) => void
 }
 
@@ -85,6 +99,7 @@ export type PendingHandoffView = {
   readonly targetId: string
   readonly targetSessionId: string
   readonly message: string
+  readonly startedAt: string
 }
 
 /**
@@ -124,6 +139,7 @@ export class HandoffRegistry {
       existing.resolve("timeout")
     }
     const id = this.createId()
+    const startedAt = new Date().toISOString()
     let held = false
     let humanCompleted = false
     let finish: (outcome: HandoffOutcome) => void
@@ -144,6 +160,7 @@ export class HandoffRegistry {
         targetId: options.targetId,
         targetSessionId: options.targetSessionId,
         message: options.message,
+        startedAt,
         resolve: (outcome) => {
           if (outcome === "resolved" && held) {
             humanCompleted = true
@@ -271,6 +288,7 @@ export class HandoffRegistry {
       targetId: pending.targetId,
       targetSessionId: pending.targetSessionId,
       message: pending.message,
+      startedAt: pending.startedAt,
     }
   }
 }

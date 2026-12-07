@@ -1,6 +1,7 @@
 export * as TabCleanup from "./tab-cleanup"
 import { DEFAULT_IDLE_MINUTES, IDLE_MINUTES_KEY, idleMinutesSetting } from "../shared/protocol"
 import { ownedGroup, TIMED_OUT, withTimeout } from "./agent-relay/wire"
+import { serialQueue } from "./serial"
 
 // Closes tabs agents opened once nobody has touched them for a while, so agent work doesn't leave a trail of
 // tabs behind. Only tabs an agent created are tracked (the relay's
@@ -9,7 +10,7 @@ import { ownedGroup, TIMED_OUT, withTimeout } from "./agent-relay/wire"
 // forgotten; an ungroup the relay starts itself keeps it tracked. `cleanup()` runs every few minutes from an alarm
 // and on demand (relay `tabs.cleanup`).
 
-type Tracked = { touched: number }
+type Tracked = { touched: number; keepOpen?: boolean; released?: boolean }
 
 const STORAGE_KEY = "tabCleanup"
 const SESSION_KEY = "tabCleanupSession"
@@ -30,14 +31,47 @@ let browserSession: Promise<boolean> | undefined
 const TOUCH_SAVE_MS = 2_000
 /** How long restore() waits for the tab and group lists; Dia's tab-group API can never settle. */
 const RESTORE_QUERY_MS = 2_000
+/** A close makes several Chrome calls, any of which can hang; fail it rather than wedge every later close. */
+const CLOSE_TIMEOUT_MS = RESTORE_QUERY_MS * 5
 /** Tabs that must stay open whatever their age, for example while a handoff waits for the user or a recording runs. */
 const guards: ((tabId: number) => boolean)[] = []
 
 export type Closed = { tabId: number; title: string; idleMinutes: number }
 
-export function track(tabId: number) {
-  tracked.set(tabId, { touched: Date.now() })
+export function track(tabId: number, options: { keepOpen?: boolean } = {}) {
+  const entry = tracked.get(tabId)
+  if (entry) {
+    entry.touched = Date.now()
+    entry.released = undefined
+    if (options.keepOpen !== undefined) entry.keepOpen = options.keepOpen || undefined
+  } else {
+    tracked.set(tabId, { touched: Date.now(), ...(options.keepOpen ? { keepOpen: true } : {}) })
+  }
   save()
+}
+
+/** Keeps a tab out of idle cleanup (or lets it back in): `tabs new` with `keepOpen`, for a tab the agent already has. */
+export function keepOpen(tabId: number, keep: boolean) {
+  const entry = tracked.get(tabId)
+  if (!entry) return
+  entry.keepOpen = keep || undefined
+  save()
+}
+
+/**
+ * Marks a tracked agent tab as intentionally detached (released by the relay, or detached when the user dismissed the
+ * debugging bar) so `closeUnattached` leaves it on the normal idle-cleanup timer instead of closing it on worker wake.
+ */
+export async function setReleased(tabId: number, released: boolean) {
+  await restore()
+  const entry = tracked.get(tabId)
+  if (!entry) return
+  const next = released || undefined
+  if (entry.released === next && !released) return
+  entry.released = next
+  if (released) entry.touched = Date.now()
+  save()
+  await flushed()
 }
 
 export function touch(tabId: number) {
@@ -47,8 +81,26 @@ export function touch(tabId: number) {
   save({ soon: true })
 }
 
+/**
+ * A tab the user took back, or an agent gave back: idle cleanup no longer has it, and the sound browse muted it with
+ * comes back. A mute the user set stays theirs.
+ */
 export function forget(tabId: number) {
-  if (tracked.delete(tabId)) save()
+  if (!tracked.delete(tabId)) return
+  save()
+  void unmuteIfOurs(tabId)
+}
+
+/** Whether browse's own mute is what keeps this tab quiet; a mute the user set is theirs. */
+function mutedByUs(tab: chrome.tabs.Tab) {
+  const mute = tab.mutedInfo
+  return mute?.muted === true && mute.reason === "extension" && mute.extensionId === chrome.runtime.id
+}
+
+/** Unmutes a tab only if browse muted it. */
+async function unmuteIfOurs(tabId: number) {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (tab && mutedByUs(tab)) await chrome.tabs.update(tabId, { muted: false }).catch(() => undefined)
 }
 
 /**
@@ -74,6 +126,30 @@ export async function isTracked(tabId: number) {
   return tracked.has(tabId)
 }
 
+/** A mute toggle waits for each tab's Chrome calls, but not forever: one hung call must not hold the toggles behind it. */
+const MUTE_TIMEOUT_MS = 2_000
+/** Mute toggles run one at a time: an on followed at once by an off must end unmuted, not half applied. */
+const muteSerially = serialQueue()
+
+/** Mutes every tab agents opened (the mute agent tabs setting turned on), or unmutes the ones browse muted. */
+export function setMuted(muted: boolean): Promise<void> {
+  return muteSerially(async () => {
+    await restore()
+    for (const tabId of tracked.keys()) await withTimeout(setTabMuted(tabId, muted), MUTE_TIMEOUT_MS)
+  })
+}
+
+/** Mutes a tab, or unmutes it only if browse muted it. */
+async function setTabMuted(tabId: number, muted: boolean) {
+  if (!muted) {
+    await unmuteIfOurs(tabId)
+    return
+  }
+  // A tab the user already muted keeps their mute, so turning the setting off again leaves it quiet.
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (tab && tab.mutedInfo?.muted !== true) await chrome.tabs.update(tabId, { muted: true }).catch(() => undefined)
+}
+
 /** Registers a check that keeps a tab open while it returns true. */
 export function guard(check: (tabId: number) => boolean) {
   guards.push(check)
@@ -84,23 +160,42 @@ export async function idleMinutes() {
   return idleMinutesSetting((await chrome.storage.local.get(IDLE_MINUTES_KEY))[IDLE_MINUTES_KEY])
 }
 
+/** Agent tabs close one at a time: two closes must not each see the other's tab and leave their window empty. */
+const closeSerially = serialQueue()
+
 /**
- * Closes an agent's tab. A tab in an agent group is ungrouped first: Chrome keeps a saved group when its last tab is
- * the window's last tab (closing the window keeps its groups saved), while emptying a group by ungrouping always
- * deletes it.
+ * Closes an agent's tab. The last tab of the last window leaves a plain tab (or a normal window, when its own is a
+ * popup) behind first, on every platform: closing it would close the window, and with it the browser on Windows and
+ * Linux, while on macOS the browser stays running with no window and the extension loses its link to the relay, which
+ * it doesn't get back by itself. It does that before ungrouping, so a failed replacement leaves the tab and its group
+ * alone. A tab in an agent group is ungrouped before closing: Chrome keeps a saved group when its last tab is the
+ * window's last tab (closing the window keeps its groups saved), while emptying a group by ungrouping always deletes
+ * it.
  */
-export async function closeAgentTab(tabId: number): Promise<void> {
+export function closeAgentTab(tabId: number): Promise<void> {
+  return closeSerially(async () => {
+    const work = closeAgentTabNow(tabId)
+    // The timeout may win; don't leave a late rejection from the work it gave up on unhandled.
+    void work.catch(() => undefined)
+    const result = await withTimeout(work, CLOSE_TIMEOUT_MS)
+    if (result === TIMED_OUT) throw new Error(`closing tab ${tabId} timed out`)
+    return result
+  })
+}
+
+async function closeAgentTabNow(tabId: number): Promise<void> {
   const tab = await chrome.tabs.get(tabId).catch(() => undefined)
   let groupId: number | undefined
-  if (tab && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
-    const group = await chrome.tabGroups.get(tab.groupId).catch(() => undefined)
-    if (group && ownedGroup(group.title)) {
-      groupId = tab.groupId
-      closing.add(tabId)
-      await chrome.tabs.ungroup(tabId).catch(() => undefined)
-    }
-  }
   try {
+    if (tab) await leaveLastWindowOpen(tab)
+    if (tab && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+      const group = await chrome.tabGroups.get(tab.groupId).catch(() => undefined)
+      if (group && ownedGroup(group.title)) {
+        groupId = tab.groupId
+        closing.add(tabId)
+        await chrome.tabs.ungroup(tabId).catch(() => undefined)
+      }
+    }
     await chrome.tabs.remove(tabId)
   } catch (error) {
     if (groupId !== undefined) {
@@ -111,39 +206,70 @@ export async function closeAgentTab(tabId: number): Promise<void> {
   }
 }
 
+/** What closing a last tab needs to keep the browser open: nothing, a plain tab, or a normal window. */
+type LastTab = "none" | "tab" | "window"
+
 /**
- * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an agent's
+ * Leaves the browser something open if closing `tab` would empty the last window: a plain tab in that window, or a
+ * new normal window when its own is a popup, where Chrome doesn't reliably open a tab. Every platform needs it: macOS
+ * keeps running without a window, but the extension then loses its link to the relay.
+ */
+async function leaveLastWindowOpen(tab: chrome.tabs.Tab): Promise<void> {
+  const replacement = await lastTabReplacement(tab)
+  if (replacement === "none") return
+  if (replacement === "tab") await chrome.tabs.create({ windowId: tab.windowId })
+  else await chrome.windows.create({ focused: false, type: "normal" })
+}
+
+/**
+ * Whether closing `tab` would empty the last window, and what to leave behind. An uncertain Chrome call counts as
+ * last: a spare tab or window is better than a browser that quits.
+ */
+async function lastTabReplacement(tab: chrome.tabs.Tab): Promise<LastTab> {
+  if (tab.id === undefined) return "none"
+  const tabs = await withTimeout(chrome.tabs.query({ windowId: tab.windowId }), RESTORE_QUERY_MS)
+    .catch((): typeof TIMED_OUT => TIMED_OUT)
+  if (tabs !== TIMED_OUT && (tabs.length !== 1 || tabs[0]?.id !== tab.id)) return "none"
+  const windows = await withTimeout(
+    chrome.windows.getAll({ windowTypes: ["normal"] }),
+    RESTORE_QUERY_MS,
+  ).catch((): typeof TIMED_OUT => TIMED_OUT)
+  if (windows !== TIMED_OUT) {
+    if (windows.some((window) => window.id !== undefined && window.id !== tab.windowId)) return "none"
+    return windows.some((window) => window.id === tab.windowId) ? "tab" : "window"
+  }
+  const own = await withTimeout(chrome.windows.get(tab.windowId), RESTORE_QUERY_MS).catch((): typeof TIMED_OUT => TIMED_OUT)
+  return own === TIMED_OUT || own.type === "normal" ? "tab" : "window"
+}
+
+/**
+ * Closes tracked tabs idle for at least `minutes` (the setting by default; with the setting at never, an explicit
  * cleanup without a time still closes only tabs idle for the default 10 minutes). Skips a tab that is the active tab
  * of the focused window, is playing audio, or is guarded. `minutes: 0` closes every unguarded tracked tab.
- * `own` is one agent's cleanup: its minutes apply to its own tabs, and every other tab also waits for the setting.
  */
-export async function cleanup(options: { minutes?: number; own?: { tabIds: readonly number[]; minutes?: number } } = {}) {
+export async function cleanup(options: { minutes?: number } = {}) {
   await restore()
-  const setting = (await idleMinutes()) || DEFAULT_IDLE_MINUTES
-  const minutes = options.minutes ?? setting
-  const own = options.own
-  const threshold = (tabId: number) => {
-    if (!own) return minutes
-    const asked = own.minutes ?? setting
-    return own.tabIds.includes(tabId) ? asked : Math.max(asked, setting)
-  }
+  const minutes = options.minutes ?? ((await idleMinutes()) || DEFAULT_IDLE_MINUTES)
   const now = Date.now()
   const focused = await chrome.windows.getLastFocused().catch(() => undefined)
   const closed: Closed[] = []
   for (const [tabId, entry] of Array.from(tracked)) {
     const idle = now - entry.touched
-    if (idle < threshold(tabId) * 60_000) continue
+    if (idle < minutes * 60_000) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
     if (!tab) {
       tracked.delete(tabId)
       continue
     }
     if (tab.pinned) {
-      tracked.delete(tabId)
+      // Pinning takes the tab back: it is the user's now, sound included.
+      forget(tabId)
       continue
     }
     if (tab.active && tab.windowId === focused?.id && focused?.focused) continue
     if (tab.audible || guards.some((check) => check(tabId))) continue
+    // `tabs new` with keepOpen: the tab stays until an agent or the user closes it.
+    if (entry.keepOpen) continue
     const removed = await closeAgentTab(tabId).then(
       () => true,
       () => false,
@@ -198,9 +324,15 @@ function restore() {
     const open = new Map(tabs.filter((tab) => tab.id !== undefined).map((tab) => [tab.id!, tab]))
     const ownedGroups = new Set(groups.filter((group) => ownedGroup(group.title)).map((group) => group.id))
     const kept: Record<string, Tracked> = {}
+    /** Stored tabs that are still open but no longer tracked: the sound browse muted them with comes back. */
+    const dropped: number[] = []
     for (const [tabId, entry] of Object.entries(saved)) {
       const tab = open.get(Number(tabId))
-      if (!tab || tab.pinned || !ownedGroups.has(tab.groupId)) continue
+      if (!tab || tab.pinned || !ownedGroups.has(tab.groupId)) {
+        // A closed tab needs nothing.
+        if (tab) dropped.push(Number(tabId))
+        continue
+      }
       kept[tabId] = entry
     }
     if (mine !== generation) return
@@ -213,6 +345,7 @@ function restore() {
     }
     for (const [tabId, entry] of Object.entries(kept))
       if (!tracked.has(Number(tabId))) tracked.set(Number(tabId), entry)
+    for (const tabId of dropped) void unmuteIfOurs(tabId)
   })()
   return restored
 }
@@ -253,7 +386,7 @@ async function flushed() {
 }
 
 const CREATING_KEY = "tabCleanupCreating"
-type Creating = { id: string; url: string; after: number; at: number }
+type Creating = { id: string; url: string; after: number; at: number; keepOpen?: boolean }
 let creatingWrites: Promise<unknown> = Promise.resolve()
 
 /**
@@ -261,9 +394,9 @@ let creatingWrites: Promise<unknown> = Promise.resolve()
  * being created (Chrome finishes creating it) never tracks it, and nobody would ever close it: a worker restart left
  * such a tab behind about every other time while agents were busy. `reconcileCreates` finds and closes it.
  */
-export async function beginCreate(url: string): Promise<string> {
+export async function beginCreate(url: string, keepOpen = false): Promise<string> {
   const after = Math.max(0, ...(await chrome.tabs.query({}).catch(() => [] as chrome.tabs.Tab[])).map((tab) => tab.id ?? 0))
-  const entry: Creating = { id: crypto.randomUUID(), url, after, at: Date.now() }
+  const entry: Creating = { id: crypto.randomUUID(), url, after, at: Date.now(), ...(keepOpen ? { keepOpen: true } : {}) }
   await updateCreating((list) => [...list, entry])
   return entry.id
 }
@@ -287,17 +420,20 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
   const closed: Closed[] = []
   const taken = new Set<number>()
   for (const entry of pending) {
-    const tab = tabs.find((candidate) =>
-      candidate.id !== undefined &&
-      candidate.id > entry.after &&
-      !taken.has(candidate.id) &&
-      !candidate.active &&
-      candidate.openerTabId === undefined &&
-      [candidate.url, candidate.pendingUrl].includes(entry.url) &&
-      !tracked.has(candidate.id) &&
-      !attached(candidate.id),
+    const tab = tabs.find(
+      (candidate) =>
+        candidate.id !== undefined &&
+        candidate.id > entry.after &&
+        !taken.has(candidate.id) &&
+        !candidate.active &&
+        candidate.openerTabId === undefined &&
+        [candidate.url, candidate.pendingUrl].includes(entry.url) &&
+        !tracked.has(candidate.id) &&
+        !attached(candidate.id),
     )
     if (tab?.id === undefined) continue
+    // A tab opened with keepOpen was made to be kept: never clean it up as an orphan.
+    if (entry.keepOpen) continue
     taken.add(tab.id)
     if (await closeAgentTab(tab.id).then(() => true, () => false)) closed.push({ tabId: tab.id, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }
@@ -313,12 +449,28 @@ export async function reconcileCreates(attached: (tabId: number) => boolean): Pr
 export async function closeUnattached(attached: (tabId: number) => boolean): Promise<Closed[]> {
   await restore()
   const closed: Closed[] = []
-  for (const tabId of Array.from(tracked.keys())) {
+  for (const [tabId, entry] of Array.from(tracked)) {
     if (attached(tabId)) continue
+    // A keepOpen tab, or one intentionally detached to idle cleanup (released / canceled_by_user), stays open.
+    if (entry.keepOpen || entry.released) continue
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (!tab) {
+      tracked.delete(tabId)
+      continue
+    }
+    if (tab.pinned) {
+      tracked.delete(tabId)
+      void unmuteIfOurs(tabId)
+      continue
+    }
+    const removed = await closeAgentTab(tabId).then(
+      () => true,
+      () => false,
+    )
+    // Keep a tab that failed to close, so a later cleanup retries it.
+    if (!removed) continue
     tracked.delete(tabId)
-    if (!tab || tab.pinned) continue
-    if (await closeAgentTab(tabId).then(() => true, () => false)) closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
+    closed.push({ tabId, title: tab.title || tab.url || "Untitled", idleMinutes: 0 })
   }
   save()
   return closed
@@ -347,7 +499,8 @@ chrome.tabs.onActivated.addListener(({ tabId }) => touch(tabId))
 chrome.tabs.onRemoved.addListener((tabId) => {
   closing.delete(tabId)
   relayUngrouping.delete(tabId)
-  forget(tabId)
+  // The tab is gone: dropping it here skips the unmute forget() makes for a tab the user took back.
+  if (tracked.delete(tabId)) save()
 })
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.pinned) forget(tabId)

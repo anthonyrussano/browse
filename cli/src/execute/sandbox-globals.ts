@@ -2,16 +2,6 @@ import { Effect } from "effect"
 import type { Browser, BrowserContext, Page } from "patchright-core"
 import { startDemonstrationRecorder } from "./demonstration.ts"
 import { createExecuteFiles, sandboxModules, type ExecuteRealm } from "../execute-realm.ts"
-import {
-  clearGhostCursorCallouts,
-  hideGhostCursor as hideGhostCursorOnPage,
-  setGhostCursorCaption,
-  setGhostCursorSpotlight,
-  showGhostCursor as showGhostCursorOnPage,
-  showGhostCursorCallout,
-  showGhostCursorKeys,
-  zoomGhostCursorCamera,
-} from "../ghost-cursor.ts"
 import type * as NetworkCapture from "../network-capture.ts"
 import { PageConsole } from "./console.ts"
 import { createScreenshotDiff } from "../snapshot/screenshot-diff.ts"
@@ -27,13 +17,13 @@ import { createWebMcpHelper } from "./webmcp.ts"
 import {
   nodeModules,
   type HandoffCallOptions,
-  type HideGhostCursorOptions,
   type SandboxGlobals,
-  type ShowGhostCursorOptions,
 } from "./code-runner.ts"
 import {
   defaultHandoffMessage,
   defaultHandoffTimeoutMs,
+  handoffDisabledMessage,
+  handoffsDisabled,
   finishHandoff,
   handoffPageContextTimeoutMs,
   SessionPageRecoveryError,
@@ -41,7 +31,6 @@ import {
   type RequestHandoff,
 } from "./page-recovery.ts"
 import { pageTargetId } from "./target-selection.ts"
-import type { ExecuteSecretsBridge } from "./secrets-bridge.ts"
 
 export function buildSandboxGlobals(deps: {
   readonly browser: Browser
@@ -51,22 +40,15 @@ export function buildSandboxGlobals(deps: {
   readonly realm: ExecuteRealm | undefined
   readonly snapshotRefs: SnapshotRefRegistry
   readonly networkCapture: NetworkCapture.Recorder
-  readonly secrets: ExecuteSecretsBridge
   readonly requestHandoff: RequestHandoff | undefined
   readonly isRecordingTarget: ((targetId: string) => boolean) | undefined
   readonly isDefaultPage: (candidate: Page) => boolean
   readonly resolveDefaultPage: () => Promise<Page>
   readonly disconnectSettled: () => Effect.Effect<void, Error>
   readonly warnSyntheticInput: () => void
+  readonly warnHandoffSkipped: (warning: string) => void
 }): SandboxGlobals {
   const { browser, context, page } = deps
-  const showGhostCursor = async (options?: ShowGhostCursorOptions) => {
-    const { page: targetPage = page, ...cursorOptions } = options ?? {}
-    await showGhostCursorOnPage({ page: targetPage, cursorOptions })
-  }
-  const hideGhostCursor = async (options?: HideGhostCursorOptions) => {
-    await hideGhostCursorOnPage({ page: options?.page ?? page })
-  }
   const ariaSnapshot = createAriaSnapshotHelper(page)
   const { snapshot, ref } = createSnapshotHelpers(page, deps.snapshotRefs)
   const screenshotDiff = createScreenshotDiff(page)
@@ -77,6 +59,10 @@ export function buildSandboxGlobals(deps: {
       throw new Error("handoff is not available in this sandbox; it requires a relay-backed browse session")
     }
     const handoffMessage = message?.trim() || defaultHandoffMessage
+    if (handoffsDisabled()) {
+      deps.warnHandoffSkipped(handoffDisabledMessage(handoffMessage))
+      return
+    }
     const timeoutMs = options?.timeoutMs ?? defaultHandoffTimeoutMs
     const handoffPage = options?.page ?? page
     if (handoffPage.isClosed() || handoffPage.context() !== context) {
@@ -114,6 +100,11 @@ export function buildSandboxGlobals(deps: {
     const demonstrationPage = options?.page ?? page
     if (demonstrationPage.isClosed() || demonstrationPage.context() !== context) {
       throw new Error("demonstrate requires an open page in the current browser context")
+    }
+    if (handoffsDisabled()) {
+      deps.warnHandoffSkipped(handoffDisabledMessage(message?.trim() || "Demonstrate the browser flow"))
+      const url = demonstrationPage.url()
+      return { startedUrl: url, endedUrl: url, steps: [], code: "" }
     }
     const recorder = await startDemonstrationRecorder(demonstrationPage)
     try {
@@ -158,58 +149,17 @@ export function buildSandboxGlobals(deps: {
     snapshot,
     ref,
     webmcp: createWebMcpHelper(page),
-    showGhostCursor,
-    hideGhostCursor,
-    ghostCursor: {
-      show: showGhostCursor,
-      hide: hideGhostCursor,
-      caption: async (title, captionOptions) => {
-        const { page: targetPage = page, ...rest } = captionOptions ?? {}
-        await setGhostCursorCaption({ page: targetPage, title, captionOptions: rest })
-      },
-      clearCaption: async (clearOptions) => {
-        await setGhostCursorCaption({ page: clearOptions?.page ?? page, title: null })
-      },
-      callout: async (target, label, calloutOptions) => {
-        const { page: targetPage = page, ...rest } = calloutOptions ?? {}
-        await showGhostCursorCallout({ page: targetPage, target, label, calloutOptions: rest })
-      },
-      clearCallouts: async (clearOptions) => {
-        await clearGhostCursorCallouts({ page: clearOptions?.page ?? page })
-      },
-      zoom: async (target, zoomOptions) => {
-        const { page: targetPage = page, ...rest } = zoomOptions ?? {}
-        await zoomGhostCursorCamera({ page: targetPage, target, zoomOptions: rest })
-      },
-      resetZoom: async (resetOptions) => {
-        const { page: targetPage = page, ...rest } = resetOptions ?? {}
-        await zoomGhostCursorCamera({ page: targetPage, target: null, zoomOptions: rest })
-      },
-      spotlight: async (target, spotlightOptions) => {
-        const { page: targetPage = page, ...rest } = spotlightOptions ?? {}
-        await setGhostCursorSpotlight({ page: targetPage, target, spotlightOptions: rest })
-      },
-      clearSpotlight: async (clearOptions) => {
-        await setGhostCursorSpotlight({ page: clearOptions?.page ?? page, target: null })
-      },
-      keys: async (keys, label, keyOptions) => {
-        await showGhostCursorKeys({ page: keyOptions?.page ?? page, keys, ...(label ? { label } : {}) })
-      },
-    },
     handoff,
     demonstrate,
     network: {
       start: (options) => Effect.runPromise(deps.networkCapture.start(page, options)),
       status: () => deps.networkCapture.status(),
-      stop: (options) => Effect.runPromise(deps.networkCapture.stop(options)),
+      stop: () => Effect.runPromise(deps.networkCapture.stop()),
       cancel: () => Effect.runPromise(deps.networkCapture.cancel()),
     },
     pageConsole: {
       start: (target) => PageConsole.start(target ?? page),
       stop: (target) => PageConsole.stop(target ?? page),
-    },
-    secrets: {
-      type: (target, name, typeOptions) => deps.secrets.typeSecret(page, target, name, typeOptions),
     },
     handoffTracker,
   }

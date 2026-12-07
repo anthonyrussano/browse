@@ -23,7 +23,7 @@ export class StubEvent {
 
 type Bounds = { left: number; top: number; width: number; height: number }
 type Window = Bounds & { id: number; type: string; state: string; focused: boolean }
-type Tab = { id: number; windowId: number; url: string; pendingUrl?: string; active: boolean; index: number; groupId: number; pinned: boolean; lastAccessed: number }
+type Tab = { id: number; windowId: number; url: string; pendingUrl?: string; active: boolean; index: number; groupId: number; pinned: boolean; muted: boolean; mutedInfo?: { muted: boolean; reason?: string; extensionId?: string }; lastAccessed: number }
 type Group = { id: number; windowId: number; title: string; color: string; collapsed: boolean }
 type CreateWindow = Partial<Bounds> & { url?: string; focused?: boolean; state?: string; type?: string }
 
@@ -83,6 +83,9 @@ function lenient<T extends object>(target: T, namespaces = false): T {
   })
 }
 
+/** The extension's id, as chrome.runtime.id answers: a mute browse set is recorded against it. */
+const RUNTIME_ID = "stubextensionid"
+
 export function createChrome() {
   let nextId = 100
   const windows = new Map<number, Window>()
@@ -110,6 +113,8 @@ export function createChrome() {
     fileAccess: false,
     notificationsFail: false,
     notifications: new Map<string, unknown>(),
+    /** Every chrome.notifications.create call, so tests can see a burst coalesce (the map only keeps the last). */
+    notificationCreates: 0,
   }
   const tabsOf = (windowId: number) => [...tabs.values()].filter((tab) => tab.windowId === windowId).map((tab) => ({ ...tab }))
   const windowsApi = lenient({
@@ -166,7 +171,7 @@ export function createChrome() {
   })
   const addTab = (windowId: number, url: string, active: boolean, lastAccessed = Date.now()) => {
     if (active) for (const other of tabs.values()) if (other.windowId === windowId) other.active = false
-    const tab: Tab = { id: nextId++, windowId, url, active, index: [...tabs.values()].filter((tab) => tab.windowId === windowId).length, groupId: -1, pinned: false, lastAccessed }
+    const tab: Tab = { id: nextId++, windowId, url, active, index: [...tabs.values()].filter((tab) => tab.windowId === windowId).length, groupId: -1, pinned: false, muted: false, lastAccessed }
     tabs.set(tab.id, tab)
     return tab
   }
@@ -183,9 +188,9 @@ export function createChrome() {
       },
     }),
     runtime: lenient({
-      id: "stubextensionid",
+      id: RUNTIME_ID,
       lastError: undefined,
-      getURL: (file: string) => `chrome-extension://stubextensionid/${file.replace(/^\//, "")}`,
+      getURL: (file: string) => `chrome-extension://${RUNTIME_ID}/${file.replace(/^\//, "")}`,
       getManifest: () => ({ version: "0.0.0-test" }),
       getPlatformInfo: async () => ({ os: "mac", arch: "arm64", nacl_arch: "arm64" }),
       sendMessage: async () => undefined,
@@ -217,6 +222,9 @@ export function createChrome() {
           for (const other of tabs.values()) if (other.windowId === tab.windowId) other.active = false
         }
         Object.assign(tab, change)
+        // Like Chrome, muting records who did it, so only the extension's own mute can be undone.
+        if (change.muted !== undefined)
+          tab.mutedInfo = change.muted ? { muted: true, reason: "extension", extensionId: RUNTIME_ID } : { muted: false }
         return { ...tab }
       },
       async move(id: number, { windowId, index }: { windowId?: number; index: number }) {
@@ -229,6 +237,7 @@ export function createChrome() {
       },
       async group({ tabIds, groupId }: { tabIds: number | number[]; groupId?: number }) {
         const ids = Array.isArray(tabIds) ? tabIds : [tabIds]
+        if (groupId !== undefined && !groups.has(groupId)) throw new Error(`No group with id: ${groupId}`)
         const id = groupId ?? nextId++
         for (const tabId of ids) {
           const tab = tabs.get(tabId)
@@ -299,6 +308,7 @@ export function createChrome() {
         return state.permissionLevel
       },
       async create(id: string, options: unknown) {
+        state.notificationCreates++
         if (state.notificationsFail) throw new Error("Notifications are blocked")
         state.notifications.set(id, options)
         return id
@@ -330,7 +340,19 @@ export type Stub = ReturnType<typeof createChrome>
  * instead of replacing the stub.
  */
 export function installChrome(): Stub {
-  const global = globalThis as { chrome?: unknown; __chromeStub?: Stub }
+  const global = globalThis as { chrome?: unknown; __chromeStub?: Stub; __browseFetchStubbed?: boolean }
+  // Isolated tests must never reach a real local relay: anything aimed at this computer gets a 404 unless the test
+  // installs its own fetch stub first. Other hosts pass through.
+  if (!global.__browseFetchStubbed) {
+    global.__browseFetchStubbed = true
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const host = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url).hostname
+      if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]")
+        return new Response("not found", { status: 404 })
+      return realFetch(input, init)
+    }) as typeof fetch
+  }
   global.__chromeStub ??= createChrome()
   global.chrome = global.__chromeStub.chrome
   return global.__chromeStub

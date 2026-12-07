@@ -1,6 +1,7 @@
 import { isJsonObject, type JsonObject } from "../../agent-relay/protocol"
 import { DebuggerHub } from "../debugger-hub"
-import { FOREIGN_FRAME, number, sleep, string, text, type AgentRelayLog } from "./wire"
+import type { RelayContext } from "./context"
+import { DETACHED_COMMAND, FOREIGN_FRAME, NAVIGATE_DETACHED, number, sleep, string, text } from "./wire"
 
 // about:blank with a fragment crashes Chrome and Vivaldi when navigated through CDP; the fragment means nothing on
 // about:blank, so send plain about:blank instead. The current page isn't checked, and url spelling varies.
@@ -14,19 +15,16 @@ function aboutBlankNavigation(url: string): string {
   return url
 }
 
-export function createRelayDebugger(deps: {
-  readonly log: AgentRelayLog
-  readonly relayTabs: Set<number>
-  readonly notify: () => void
-  readonly forget: (tabId: number) => void
-  readonly send: (message: JsonObject) => void
-}) {
+export function createRelayDebugger(
+  deps: Pick<RelayContext, "log" | "relayTabs" | "pageStatuses" | "notify" | "forget" | "send">,
+) {
+  const isWaiting = (tabId: number) => deps.pageStatuses.get(tabId)?.state === "waiting"
   /** Re-attaches the relay to a tab whose debugger dropped; true when it is attached again. */
   const reattach = (tabId: number) =>
     DebuggerHub.attach(tabId).then(
       () => {
-        // A new attachment starts without the relay's focus emulation, which keeps a background tab from throttling.
-        void chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined)
+        // Focus emulation is the relay's to set (it knows which tab the user is looking at); forcing it on here would
+        // leave a background tab reporting document.hidden and document.hasFocus() as if it were the active one.
         if (!deps.relayTabs.has(tabId)) {
           deps.relayTabs.add(tabId)
           deps.notify()
@@ -47,6 +45,16 @@ export function createRelayDebugger(deps: {
     if (removed) deps.log.add("evict", { tabId, removed })
   }
 
+  /** The tab outlived the detach: attach again and say where it ended up, instead of reporting it closed. */
+  const navigateDetached = async (tabId: number, error: unknown): Promise<never> => {
+    if (!(await chrome.tabs.get(tabId).catch(() => undefined))) throw error
+    const reattached = await reattach(tabId)
+    const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (!tab) throw error
+    deps.log.add("cdp.navigateDetached", { tabId, reattached, status: tab.status ?? "" })
+    throw new Error(`${NAVIGATE_DETACHED}${tab.pendingUrl ?? tab.url ?? ""}`)
+  }
+
   const sendCommand = async (params: JsonObject | undefined): Promise<JsonObject> => {
     const tabId = number(params, "tabId")
     const method = string(params, "method")
@@ -62,7 +70,9 @@ export function createRelayDebugger(deps: {
     try {
       return await call()
     } catch (error) {
-      if (!FOREIGN_FRAME.test(text(error))) throw error
+      if (sessionId === undefined && navigateUrl !== undefined && DETACHED_COMMAND.test(text(error))) return navigateDetached(tabId, error)
+      // Never evict another extension's UI (e.g. 1Password passkey prompt) while waiting on the user.
+      if (!FOREIGN_FRAME.test(text(error)) || isWaiting(tabId)) throw error
       for (let attempt = 0; attempt < 2; attempt++) {
         deps.log.add("cdp.recover", { tabId, cdp: method, attempt, error: text(error) })
         await evictForeignFrames(tabId)
@@ -87,9 +97,16 @@ export function createRelayDebugger(deps: {
   /**
    * Chrome reports a foreign extension frame taking over as target_closed, the same as a closed tab. While
    * the tab still exists, evict the frame and attach again; the relay then verifies the tab is still usable.
+   * While waiting on the user (handoff or demonstrate), leave the foreign UI untouched and stay detached so
+   * password managers (e.g. 1Password passkey prompts) can finish; the relay reattaches once the user continues.
    */
   const recover = async (tabId: number, reason: string) => {
     const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+    if (tab && isWaiting(tabId)) {
+      deps.log.add("debugger.deferred", { tabId, reason })
+      deps.send({ method: "debugger.detached", params: { tabId, reason, waiting: true } })
+      return
+    }
     let kept = false
     if (tab) {
       await evictForeignFrames(tabId)
