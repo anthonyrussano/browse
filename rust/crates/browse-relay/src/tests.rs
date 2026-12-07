@@ -29,6 +29,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 mod drivers_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "surface_tests.rs"]
+mod surface_tests;
 
 struct Harness {
     handle: RelayHandle,
@@ -203,13 +205,13 @@ fn fake_extension_with_urls(socket: Socket, next_tab: i64, urls: TargetUrls) -> 
                         _ => json!({ "tabId": tab, "windowId": 500 + tab, "rule": "last-focused" }),
                     }
                 }
-                "tabs.windows" => {
-                    let windows: serde_json::Map<String, Value> = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64).map(|tab| (tab.to_string(), json!(500 + tab))).collect();
-                    json!({ "windows": windows })
+                "tabs.windows" | "tabs.pages" => {
+                    let tabs = params["tabIds"].as_array().into_iter().flatten().filter_map(Value::as_i64);
+                    let windows: serde_json::Map<String, Value> = tabs.clone().map(|tab| (tab.to_string(), json!(500 + tab))).collect();
+                    let pages: serde_json::Map<String, Value> = tabs.map(|tab| (tab.to_string(), json!({ "url": format!("https://example.com/now/{tab}"), "title": "Now" }))).collect();
+                    json!({ "windows": windows, "pages": pages })
                 }
-                "debugger.attach" => {
-                    json!({})
-                }
+                "debugger.attach" => json!({}),
                 "settings.get" | "settings.set" => {
                     let mut settings = settings.lock().unwrap();
                     if let Some(values) = params["values"].as_object() {
@@ -546,32 +548,6 @@ async fn disabled_handoff_and_demonstration_skip_without_browser_actions() {
     assert!(seen.cdp("Page.getFrameTree").is_empty());
 }
 
-/// The relay picks a client's tools and instructions by the name the MCP proxy forwards.
-#[tokio::test]
-async fn the_client_name_decides_tools_and_instructions() {
-    if std::env::var_os("OPENCODE_BROWSER_TOOLS").is_some() {
-        return;
-    }
-    let h = harness().await;
-    let port = h.handle.port();
-    let auth = format!("Bearer {}", h.handle.token());
-    let get = |path: &'static str, client: &'static str| {
-        let auth = auth.clone();
-        async move {
-            let headers = [("Authorization", auth.as_str()), (browse_core::CLIENT_HEADER, client)];
-            crate::client::request(port, "GET", path, &headers, None, Duration::from_secs(5)).await.unwrap().json().unwrap()
-        }
-    };
-    let names = |tools: Value| tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    // This registry has no execute tool; the execute surface keeps status and tabs.
-    assert_eq!(names(get("/tools", "claude-code").await), ["status", "tabs"]);
-    assert!(names(get("/tools", "opencode").await).contains(&"handoff".to_string()));
-    let plain = get("/instructions", "opencode").await;
-    assert!(plain["instructions"].as_str().unwrap().contains("Pass that `tab` to every other tool"), "{plain}");
-    let scripted = get("/instructions", "cursor").await;
-    assert!(scripted["instructions"].as_str().unwrap().contains("execute"), "{scripted}");
-}
-
 #[tokio::test]
 async fn navigation_respects_the_tab_allowlist() {
     let h = harness().await;
@@ -765,7 +741,7 @@ fn retaking_the_state_lock_panics_instead_of_deadlocking() {
         auto_update: None,
         handoffs_disabled: false,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     let held = relay.st();
@@ -788,7 +764,7 @@ fn the_state_lock_can_be_taken_again_once_released() {
         auto_update: None,
         handoffs_disabled: false,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     };
     let one = crate::relay::Relay::new(config(paths.clone())).unwrap();
     let two = crate::relay::Relay::new(config(paths.clone())).unwrap();
@@ -817,7 +793,7 @@ fn an_address_never_replaces_a_known_browser_name() {
         auto_update: None,
         handoffs_disabled: false,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     let mut st = relay.st();
@@ -1002,7 +978,7 @@ fn a_persist_queued_after_the_final_one_does_nothing() {
         auto_update: None,
         handoffs_disabled: false,
         firefox: None,
-        installed: None,
+        installed: None, profile_names: None,
     })
     .unwrap();
     relay.persist_now();
@@ -2125,7 +2101,7 @@ async fn only_a_local_unnamed_chrome_hello_is_looked_up() {
             auto_update: None,
             handoffs_disabled: false,
             firefox: None,
-            installed: Some(installed),
+            installed: Some(installed), profile_names: None,
         })
         .unwrap()
     };

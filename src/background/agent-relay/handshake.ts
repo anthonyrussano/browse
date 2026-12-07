@@ -1,6 +1,7 @@
 import {
   defaultRelayPort,
   extensionCapabilityKeepOpen,
+  extensionCapabilityTabPages,
   extensionCapabilityTabRelease,
   extensionCapabilityTabWindows,
   extensionProtocolVersion,
@@ -10,6 +11,8 @@ import {
 } from "../../agent-relay/protocol"
 import {
   BROWSER_NAME_KEY,
+  LABS_PROFILE_NAMES_KEY,
+  labToggle,
   RELAY_ADDRESS_KEY,
   relayAddress,
   type AgentRelayStatus,
@@ -27,6 +30,7 @@ import {
   unwrapToken,
   type PairingCode,
 } from "../pairing"
+import { DebuggerHub } from "../debugger-hub"
 import { TabCleanup } from "../tab-cleanup"
 import { relaySnapshot, type RelayContext } from "./context"
 import { codePort, relayTarget } from "./discovery"
@@ -219,6 +223,7 @@ export function createRelayHandshake(
     if (!stored) await chrome.storage.local.set({ [PROFILE_KEY]: profile })
     const using = await credential()
     const name = await browserName()
+    const profileNames = labToggle((await chrome.storage.local.get(LABS_PROFILE_NAMES_KEY))[LABS_PROFILE_NAMES_KEY])
     const ecdh = using?.kind === "code" ? await ecdhKeyPair() : undefined
     if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return
     if (using === undefined) return current.close(1000, "Not paired")
@@ -250,14 +255,21 @@ export function createRelayHandshake(
           // Optional additions an older relay ignores. `tab-release` keeps an agent tab open (and on idle cleanup)
           // when a relay releases it instead of closing it. `tab-windows` places a new tab by `newWindow`, `beside`
           // and `follow`, and says which window tabs are in (`tabs.windows`); `keep-open` lets a relay hold a tab
-          // past idle cleanup.
-          capabilities: [extensionCapabilityTabRelease, extensionCapabilityTabWindows, extensionCapabilityKeepOpen],
+          // past idle cleanup; `tab-pages` says where tabs are (`tabs.pages`) while their debugger is detached.
+          capabilities: [
+            extensionCapabilityTabRelease,
+            extensionCapabilityTabWindows,
+            extensionCapabilityKeepOpen,
+            extensionCapabilityTabPages,
+          ],
           profileId: profile.id,
           profileName: profile.name ?? "browse",
           // What agents call this browser: the name set on the status page, else the relay names it from these
           // and the computer ("Chrome on MacBook").
           browser: browserBrand(),
           ...(name ? { name } : {}),
+          // Labs: with no name set, a relay on this computer names the browser after its profile ("Chrome – Work").
+          ...(profileNames === "on" ? { labs: { profileNames } } : {}),
           pairing: { nonce, mode, ...(ecdh ? { ecdh: ecdh.publicKey } : {}) },
         },
       }),
@@ -388,7 +400,12 @@ export function createRelayHandshake(
     ctx.log.add("pairing.ok", { source: using.kind })
     // Tabs an agent opened say so: a relay that can't match one to a session after a restart releases it rather
     // than closing it, and a released tab stays tracked so the user's idle-cleanup setting decides when it goes.
-    for (const tabId of Array.from(ctx.relayTabs)) {
+    // Only announce tabs whose debugger is actually attached: a tab temporarily detached during a waiting handoff
+    // stays in relayTabs so Continue/toolbar still work, and announcing it as attached would fail Page.enable on
+    // reconnect and close it.
+    const liveAttached = new Set(DebuggerHub.attachedTabs())
+    const announced = Array.from(ctx.relayTabs).filter((tabId) => liveAttached.has(tabId))
+    for (const tabId of announced) {
       // The cleanup tracking says who opened the tab: a tab it doesn't track (or couldn't tell us about) is not an
       // agent's, so the relay releases it rather than closing it.
       const agent = (await withTimeout(TabCleanup.isTracked(tabId), OWNER_TIMEOUT_MS)) === true
@@ -396,7 +413,7 @@ export function createRelayHandshake(
       current.send(JSON.stringify({ method: "debugger.attached", params: { tabId, ...(agent ? { agent: true } : {}) } }))
     }
     current.send(JSON.stringify({ method: "ready" }))
-    ctx.log.add("hello", { tabs: ctx.relayTabs.size, protocol: extensionProtocolVersion })
+    ctx.log.add("hello", { tabs: announced.length, protocol: extensionProtocolVersion })
     ops.onAuthenticated(current)
   }
 
@@ -413,11 +430,11 @@ export function createRelayHandshake(
   }
 
   const onPairingStorageChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
-    if (area !== "local" || !(PAIRING_KEY in changes || RELAY_ADDRESS_KEY in changes || BROWSER_NAME_KEY in changes))
-      return
+    const renamed = BROWSER_NAME_KEY in changes || LABS_PROFILE_NAMES_KEY in changes
+    if (area !== "local" || !(PAIRING_KEY in changes || RELAY_ADDRESS_KEY in changes || renamed)) return
     if (
       !(RELAY_ADDRESS_KEY in changes) &&
-      !(BROWSER_NAME_KEY in changes) &&
+      !renamed &&
       clearingCode &&
       changes[PAIRING_KEY]?.newValue === undefined
     ) {

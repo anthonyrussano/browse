@@ -58,6 +58,9 @@ pub struct ExtensionTab {
     pub protected_frames: HashSet<String>,
     /// Chrome won't let the debugger into the tab ("Cannot attach to this target": a blocked load's error page).
     pub unattachable: bool,
+    /// Chrome detached the debugger while the tab was waiting on a handoff (e.g. a password manager passkey prompt);
+    /// reattach is deferred until the handoff finishes so the user's UI isn't evicted.
+    pub detached_during_handoff: bool,
     /// Child frames seen attaching (with a parent), so a navigation intent can be told apart from the main frame's.
     pub child_frames: HashSet<String>,
     /// The one CDP handle tools get for this attachment.
@@ -76,6 +79,7 @@ impl ExtensionTab {
             protected_ui: false,
             protected_frames: HashSet::new(),
             unattachable: false,
+            detached_during_handoff: false,
             child_frames: HashSet::new(),
             cdp,
             idle_epoch: 0,
@@ -104,6 +108,16 @@ pub enum TabTransport {
     Direct(DirectTab),
 }
 
+/// Window ids for a directly driven browser's tabs: each protocol window id (WebDriver BiDi's `clientWindow`) gets a
+/// stable positive integer, like the extension's own window ids, for `tabs` to show.
+#[derive(Default)]
+pub struct DirectWindows {
+    ids: HashMap<String, i64>,
+    next_id: i64,
+    /// The remembered agent window's `clientWindow` (OPENCODE_BROWSER_AGENT_WINDOW=separate).
+    agent_window: Option<String>,
+}
+
 /// A browser the relay drives directly (`POST /drivers/connect`), next to the extension's links.
 pub struct DriverEntry {
     /// Stable key (`driver:bidi:127.0.0.1:<port>`, or the caller's), which browsers.json and tabs' `link_key` use.
@@ -117,6 +131,10 @@ pub struct DriverEntry {
     pub endpoint: Option<String>,
     pub local: bool,
     pub driver: Arc<dyn browse_core::BrowserDriver>,
+    /// The window ids `tabs` shows for its tabs, and the window agent tabs were put in (the "separate" setting).
+    pub(crate) windows: Mutex<DirectWindows>,
+    /// Serializes choosing and making the separate agent window, so two tabs opened at once share one window.
+    pub(crate) open_lock: tokio::sync::Mutex<()>,
     pub(crate) connected: AtomicBool,
     pub(crate) pump: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -136,12 +154,36 @@ impl DriverEntry {
             local,
             connected: AtomicBool::new(true),
             pump: Mutex::new(None),
+            windows: Mutex::new(DirectWindows::default()),
+            open_lock: tokio::sync::Mutex::new(()),
             driver,
         }
     }
 
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// The tool-facing window id for a `clientWindow`, the same one every time (ids start at 1, like Chrome's).
+    pub(crate) fn window_id(&self, client_window: &str) -> i64 {
+        let mut windows = self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(id) = windows.ids.get(client_window) {
+            return *id;
+        }
+        windows.next_id += 1;
+        let id = windows.next_id;
+        windows.ids.insert(client_window.to_string(), id);
+        id
+    }
+
+    /// The window agent tabs were put in, while it is the one to keep using.
+    pub(crate) fn agent_window(&self) -> Option<String> {
+        self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).agent_window.clone()
+    }
+
+    /// Remembers (or forgets) the window agent tabs go in when the browser opens agent tabs separately.
+    pub(crate) fn set_agent_window(&self, window: Option<String>) {
+        self.windows.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).agent_window = window;
     }
 
     /// Marks the driver gone and stops its event pump.
@@ -795,6 +837,8 @@ pub struct Relay {
     pub firefox: Option<crate::firefox::Discovery>,
     /// The Chrome-family browsers here with browse enabled, to name a browser that only says it is Chrome.
     pub installed: Option<InstalledBrowsers>,
+    /// The name of the local browser profile a browse key belongs to (the Labs "profile names" feature).
+    pub profile_names: Option<ProfileNames>,
     /// When the relay last tried to attach the recorded Firefox profiles.
     pub(crate) auto_attached: Mutex<Option<Instant>>,
     /// Driver keys of recorded profiles whose WebDriver BiDi session another client holds.
@@ -814,11 +858,17 @@ pub struct RelayConfig {
     pub firefox: Option<crate::firefox::Discovery>,
     /// The Chrome-family browsers here with browse enabled; None looks nowhere.
     pub installed: Option<InstalledBrowsers>,
+    /// Looks up the name of the local profile a browse key belongs to; None looks nowhere.
+    pub profile_names: Option<ProfileNames>,
 }
 
 /// Names of the Chrome-family browsers on this computer with a profile that has browse enabled ("Google Chrome",
 /// "Helium"), from the `browse` binary's browser list.
 pub type InstalledBrowsers = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// The name of the Chrome-family profile on this computer whose browse extension holds the hello's `profileId`, as
+/// the browser shows it ("Work"), from the `browse` binary's browser list.
+pub type ProfileNames = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The idle close setting's 10 minute default (src/shared/protocol.ts DEFAULT_IDLE_MINUTES): the idle time for tabs
 /// no browser setting covers.
@@ -891,6 +941,7 @@ impl Relay {
             finished: AtomicBool::new(false),
             firefox: config.firefox,
             installed: config.installed,
+            profile_names: config.profile_names,
             auto_attached: Mutex::new(None),
             firefox_busy: Mutex::new(Vec::new()),
         }))

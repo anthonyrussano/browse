@@ -20,7 +20,7 @@ pub use driver::{
     NetworkEvent, NetworkOptions, NetworkRequest, PageEvent, PdfOptions, PointerEvent, PointerStep, Realm, Receiver, Rect, RemoteRef,
     RequestId,
     ResponseHead, Returns, Screencast, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription,
-    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, World, is_fragment_change, order_frames,
+    TabDriver, TabPolicy, TargetId, Viewport, ViewportOverride, WindowPlacement, World, is_fragment_change, order_frames,
 };
 
 use std::any::{Any, TypeId};
@@ -470,6 +470,8 @@ pub struct ToolCallRequest {
 }
 
 pub const CLIENT_HEADER: &str = "OpenCode-Browser-Client";
+/// The tools an MCP client asked for (`browse mcp --tools plain|execute|all`); OPENCODE_BROWSER_TOOLS on the relay wins.
+pub const TOOLS_HEADER: &str = "OpenCode-Browser-Tools";
 pub const CALL_HEADER: &str = "OpenCode-Browser-Call";
 
 #[cfg(test)]

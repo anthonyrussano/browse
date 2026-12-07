@@ -55,6 +55,8 @@ pub struct ServeOptions {
     /// The Chrome-family browsers here with browse enabled, to name a local browser that says it is Chrome (Helium
     /// does, on purpose). None: the extension's word is kept.
     pub installed: Option<crate::relay::InstalledBrowsers>,
+    /// Names a local browser after its profile when the user turned on the Labs feature. None: never.
+    pub profile_names: Option<crate::relay::ProfileNames>,
 }
 
 fn default_firefox() -> Option<crate::firefox::Discovery> {
@@ -74,6 +76,7 @@ impl Default for ServeOptions {
             port_candidates: None,
             firefox: default_firefox(),
             installed: None,
+            profile_names: None,
         }
     }
 }
@@ -191,6 +194,7 @@ pub async fn start(options: ServeOptions, tools: Vec<Arc<dyn Tool>>) -> anyhow::
         handoffs_disabled: options.handoffs_disabled,
         firefox: options.firefox.clone(),
         installed: options.installed.clone(),
+        profile_names: options.profile_names.clone(),
     })?;
     *relay.tools.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = tools;
     let state = RelayState { port: addr.port(), configured_port: configured, pid: std::process::id(), instance_id: relay.instance_id.clone(), started_at: relay.started_at.clone() };
@@ -454,6 +458,7 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
     let waiting = header(request, "x-browse-install") == Some("waiting");
     let client_pid = header(request, "opencode-browser-client-pid").and_then(|v| v.parse::<u32>().ok()).filter(|p| *p > 0);
     let client = header(request, &browse_core::CLIENT_HEADER.to_ascii_lowercase()).map(str::to_string);
+    let requested = header(request, &browse_core::TOOLS_HEADER.to_ascii_lowercase()).map(str::to_string);
     let call_key = header(request, &browse_core::CALL_HEADER.to_ascii_lowercase()).filter(|k| !k.is_empty() && k.len() <= 128).map(str::to_string);
     // The TypeScript client's HTTP client (Effect's) sends trace headers on every request; this build's never does.
     let typescript_client = header(request, "b3").is_some();
@@ -487,10 +492,10 @@ async fn answer(relay: Arc<Relay>, peer: SocketAddr, request: &mut Request<Incom
                 .iter()
                 .map(|t| t.spec())
                 .collect();
-            let specs = crate::surface::labs(crate::surface::tools(client.as_deref(), specs), |lab| relay.lab_on_anywhere(lab));
+            let specs = crate::surface::labs(crate::surface::tools(client.as_deref(), requested.as_deref(), specs), |lab| relay.lab_on_anywhere(lab));
             json_response(StatusCode::OK, &serde_json::to_value(specs).unwrap_or_default())
         }
-        ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions_for_mode(client.as_deref().unwrap_or_default(), relay.handoffs_disabled) })),
+        ("GET", "/instructions") => json_response(StatusCode::OK, &json!({ "instructions": crate::surface::instructions_for_mode(client.as_deref().unwrap_or_default(), requested.as_deref(), relay.handoffs_disabled) })),
         ("POST", "/tools/call") => {
             let request: ToolCallRequest = match parsed().map(serde_json::from_value) {
                 Ok(Ok(request)) => request,
