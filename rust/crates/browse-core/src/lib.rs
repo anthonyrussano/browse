@@ -200,7 +200,7 @@ pub fn handoffs_disabled() -> bool {
     std::env::var(HANDOFF_ENV).as_deref() != Ok("0")
 }
 
-pub const UNATTENDED_GUIDANCE: &str = "Handoffs are disabled by default. Handoff and demonstration return immediately with a warning. Never retry-loop a blocked site. If a challenge blocks progress or the site refuses the visit, try another source and report the block.";
+pub const UNATTENDED_GUIDANCE: &str = "Handoffs are disabled by default. Handoff and demonstration return immediately with a warning. You can attempt to solve a captcha or challenge yourself. Never retry-loop a blocked site. If the attempt fails or the site refuses the visit, report findings.";
 
 pub fn skipped_handoff_warning(message: &str) -> String {
     format!("Handoff skipped: handoffs are disabled ({HANDOFF_ENV}=0 turns them on). No person completed the step: {message}. Verify the page state and find another way forward.")
