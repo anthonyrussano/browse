@@ -438,6 +438,22 @@ A build from a checkout (`cargo run -p browse -- install`) is used in place and 
 Release workflow in GitHub Actions), and [rust/PLAN.md](rust/PLAN.md) the layout of the Rust crates. `cli/` is the
 earlier TypeScript implementation, kept as a reference.
 
+### Building this fork
+
+Build from this fork’s `dev` branch to include its local patches. In a clone
+of `anthonyrussano/browse`, use `git switch dev` and
+`git pull --ff-only origin dev` before the release build.
+
+```sh
+cd rust
+cargo build --release --locked -p browse
+./target/release/browse --version
+```
+
+To sync with `anomalyco/browse`, merge its `dev` into a review branch based
+on this fork’s `dev`. Check the fork’s handoff behavior before merging the
+review branch back with a merge commit.
+
 ## Contributing
 
 We don't take pull requests. [Open an issue](https://github.com/anomalyco/browse/issues)
